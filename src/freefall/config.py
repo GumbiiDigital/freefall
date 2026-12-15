@@ -106,8 +106,8 @@ def check_base_url(vendor: str, url: str) -> None:
 
 @dataclass
 class Config:
-    provider: str = "openrouter:google/gemini-3.1-flash-lite"
-    decider: str = "openai:gpt-6-luna"
+    provider: str = "ollama:Qwen4-35B-A3B-FITQ-4.00bpw"
+    decider: str = "local"
     dry_run: bool = True
 
     # capture
@@ -153,7 +153,7 @@ class Config:
     dexter_allow_cleartext: bool = False
 
     # voice
-    stt: str = "openai:gpt-4o-mini-transcribe"
+    stt: str = "parakeet:mlx-community/parakeet-tdt-0.6b-v3"
     partial_every_s: float = 1.0
 
     # live mode (README: Live mode)

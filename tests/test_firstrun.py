@@ -51,7 +51,8 @@ def test_doctor_explains_missing_permissions_and_keys(monkeypatch):
     assert "Microphone is blocked for Terminal" in text
     assert "No model is reachable" in text and "fake:demo" in text
     assert not any("MISSING" in f for f in fixes)
-    assert "offline 'local' checker" in doctor_notes(Config())[0]
+    assert doctor_notes(Config()) == []
+    assert "offline 'local' checker" in doctor_notes(Config(decider="openai:gpt-6-luna"))[0]
 
 
 def test_doctor_points_to_a_model_you_have_a_key_for(monkeypatch):

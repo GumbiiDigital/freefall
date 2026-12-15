@@ -139,9 +139,8 @@ import Testing
         let port = freePort()
         // The injected reader stands in for the Keychain.
         let reader: (String) -> String? = { $0 == "OPENROUTER_API_KEY" ? Self.syntheticKey : nil }
-        let accounts = BrainLaunch.brainKeyAccounts(provider: "OpenRouter", liveProvider: LiveProviders.appDefault)
         let out = ensure(b, port: port, spec: "openrouter:google/gemini-3.1-flash-lite",
-                         keys: { KeychainStore.keys(for: accounts, read: reader) })
+                         keys: { KeychainStore.keys(for: ["OPENROUTER_API_KEY"], read: reader) })
         #expect(out == .started, "log: \(b.logTail())")
         let pid = try #require(b.process?.processIdentifier)
         // The brain found the key in its environment and says so by name.
@@ -167,6 +166,26 @@ import Testing
         key = "sk-or-v1-second-\(UUID().uuidString)"
         #expect(ensure(b, port: port, spec: "fake:demo", keys: { ["OPENROUTER_API_KEY": key] }) == .started)
         #expect(b.process?.processIdentifier != first, "a new key restarts the brain")
+        b.stop()
+    }
+
+    @Test(.enabled(if: BrainProcessTests.hasVenv)) func changedLocalServerURLRestartsOurBrain() throws {
+        let b = repoBrain("local-url")
+        let port = freePort()
+        func run(url: String) -> BrainProcess.Outcome {
+            var got: BrainProcess.Outcome = .failed("no callback")
+            let sem = DispatchSemaphore(value: 0)
+            b.ensure(brainURL: "ws://127.0.0.1:\(port)/v1/session", providerSpec: "fake:demo",
+                     localServerURL: url, keys: { [:] }) { got = $0; sem.signal() }
+            sem.wait()
+            return got
+        }
+        #expect(run(url: "http://127.0.0.1:11434/v1") == .started)
+        let first = try #require(b.process?.processIdentifier)
+        #expect(run(url: "http://127.0.0.1:11434/v1") == .started)
+        #expect(b.process?.processIdentifier == first, "same localServerURL, same brain")
+        #expect(run(url: "http://127.0.0.1:8000/v1") == .started)
+        #expect(b.process?.processIdentifier != first, "a new localServerURL restarts the brain")
         b.stop()
     }
 

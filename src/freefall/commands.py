@@ -138,6 +138,7 @@ class Rejected:
 Parsed = Union[Command, Rejected]
 
 _PREFIX = re.compile(r"^\s*(?:[-*•>]+\s*|\d+[.)]\s+|`+)?")
+_TOOL_CALL_EDGE = (re.compile(r"^(?:\s*</?tool_call>\s*)+"), re.compile(r"(?:\s*</?tool_call>\s*)+$"))
 _NUM = r"-?\d+(?:\.\d+)?"
 _SMART = str.maketrans({"“": '"', "”": '"', "„": '"', "‘": "'", "’": "'"})
 
@@ -178,8 +179,12 @@ def _unterminated_quote(text: str) -> bool:
 
 def _clean(line: str) -> str:
     s = line.translate(_SMART).strip()
+    s = _TOOL_CALL_EDGE[0].sub("", s)
+    s = _TOOL_CALL_EDGE[1].sub("", s).strip()
     s = _PREFIX.sub("", s, count=1)
     s = s.rstrip("`").strip()
+    s = _TOOL_CALL_EDGE[0].sub("", s)
+    s = _TOOL_CALL_EDGE[1].sub("", s).strip()
     # click(10, 20) / click 10,20 -> click 10 20
     s = re.sub(r"^([A-Za-z_]+)\((.*)\)\s*;?$", r"\1 \2", s)
     return s

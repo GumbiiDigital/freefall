@@ -4,15 +4,18 @@
   groq:<model>        any OpenAI-compatible transcription endpoint via base_urls
   openai-compatible:<model>  a local or self-hosted server; the key is optional
   gemini:<model>      Google Gemini generateContent with inline WAV audio
+  parakeet:<model>    local Apple Silicon MLX Parakeet (parakeet-mlx)
   fake:<text>         returns fixed text (tests)
 """
 from __future__ import annotations
 
+import asyncio
 import base64
 import io
+import threading
 import time
 import wave
-from typing import Protocol
+from typing import Any, Callable, Protocol
 
 import httpx
 
@@ -115,6 +118,110 @@ class GeminiTranscription:
         return "".join(parts).strip()
 
 
+DEFAULT_PARAKEET_MODEL = "mlx-community/parakeet-tdt-0.6b-v3"
+_PARAKEET_CACHE: dict[str, Any] = {}
+_PARAKEET_LOCK = threading.Lock()
+
+
+def _load_parakeet(model_id: str) -> Any:
+    try:
+        import mlx.core as mx
+        from parakeet_mlx import from_pretrained
+    except ImportError as exc:
+        raise RuntimeError(
+            "parakeet-mlx is not installed; install it with: pip install -e '.[parakeet]'"
+        ) from exc
+    model = from_pretrained(model_id)
+    # Materialize lazy weight casts on the loading thread so later calls from
+    # other ThreadPoolExecutor worker threads never reference a foreign stream.
+    params = getattr(model, "parameters", None)
+    if callable(params):
+        mx.eval(params())
+    return model
+
+
+def _pcm_to_float_samples(pcm: bytes, src_rate: int, dst_rate: int):
+    import numpy as np
+
+    usable = len(pcm) - (len(pcm) % 2)
+    if usable <= 0:
+        return np.zeros(0, dtype=np.float32)
+    samples = np.frombuffer(pcm[:usable], dtype="<i2").astype(np.float32) / 32768.0
+    if src_rate <= 0 or dst_rate <= 0 or src_rate == dst_rate or len(samples) < 2:
+        return samples
+    out_len = max(1, int(round(len(samples) * dst_rate / src_rate)))
+    x_old = np.linspace(0.0, 1.0, len(samples), endpoint=False)
+    x_new = np.linspace(0.0, 1.0, out_len, endpoint=False)
+    return np.interp(x_new, x_old, samples).astype(np.float32)
+
+
+def _parakeet_logmel(samples: Any, preprocessor_config: Any) -> Any:
+    import mlx.core as mx
+    from parakeet_mlx.audio import get_logmel
+
+    return get_logmel(mx.array(samples, dtype=mx.float32), preprocessor_config)
+
+
+class ParakeetSTT:
+    """Local Apple Silicon Parakeet speech-to-text via parakeet-mlx (in-memory, no ffmpeg)."""
+
+    def __init__(
+        self,
+        model: str = "",
+        *,
+        loader: Callable[[str], Any] | None = None,
+        logmel: Callable[[Any, Any], Any] | None = None,
+    ):
+        self.model = model or DEFAULT_PARAKEET_MODEL
+        self.name = f"parakeet:{self.model}"
+        self._loader = loader or _load_parakeet
+        self._logmel = logmel or _parakeet_logmel
+        self.last_ms = 0.0
+
+    def _get_model_locked(self) -> Any:
+        cached = _PARAKEET_CACHE.get(self.model)
+        if cached is not None:
+            return cached
+        try:
+            loaded = self._loader(self.model)
+        except ImportError as exc:
+            raise RuntimeError(
+                "parakeet-mlx is not installed; install it with: pip install -e '.[parakeet]'"
+            ) from exc
+        _PARAKEET_CACHE[self.model] = loaded
+        return loaded
+
+    def _transcribe_sync(self, pcm: bytes, rate: int) -> str:
+        t0 = time.perf_counter()
+        with _PARAKEET_LOCK:
+            model = self._get_model_locked()
+            cfg = getattr(model, "preprocessor_config", None)
+            target_rate = getattr(cfg, "sample_rate", 16000)
+            hop_length = getattr(cfg, "hop_length", 160)
+            samples = _pcm_to_float_samples(pcm, rate, target_rate)
+            if len(samples) < hop_length:
+                self.last_ms = (time.perf_counter() - t0) * 1000
+                return ""
+            mel = self._logmel(samples, cfg)
+            shape = getattr(mel, "shape", None)
+            if shape is not None and len(shape) >= 2 and shape[1] == 0:
+                self.last_ms = (time.perf_counter() - t0) * 1000
+                return ""
+            results = model.generate(mel)
+            self.last_ms = (time.perf_counter() - t0) * 1000
+        result = results[0] if isinstance(results, (list, tuple)) and results else results
+        text = getattr(result, "text", None)
+        if text is None:
+            text = "" if result is None else str(result)
+        return text.strip()
+
+    async def transcribe(self, pcm: bytes, rate: int) -> str:
+        if len(pcm) < 2:
+            self.last_ms = 0.0
+            return ""
+        return await asyncio.to_thread(self._transcribe_sync, pcm, rate)
+
+
 class FakeSTT:
     def __init__(self, text: str = ""):
         self.text = text
@@ -138,4 +245,6 @@ def make_stt(spec: str, config: Config) -> STT:
         return OpenAITranscription(model, config.api_key(vendor), config.base_url(vendor), vendor)
     if vendor == "gemini":
         return GeminiTranscription(model, config.api_key("gemini"), config.base_url("gemini"))
+    if vendor == "parakeet":
+        return ParakeetSTT(model)
     raise ValueError(f"unknown STT {spec!r}")

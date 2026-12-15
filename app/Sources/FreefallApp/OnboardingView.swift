@@ -100,7 +100,7 @@ struct OnboardingView: View {
             return Copy(title: "Let Freefall use your apps", body: "Accessibility lets Freefall press buttons and type for you, and stop the moment you touch the mouse or keyboard.",
                         pane: "Privacy_Accessibility", waiting: "Waiting for Accessibility")
         case .model:
-            return Copy(title: "Pick a model", body: "Any provider works. Your key goes to the login Keychain and is handed only to the brain Freefall starts on this Mac.",
+            return Copy(title: "Connect your local model", body: "Point Freefall at your local or SSH-tunneled OpenAI-compatible server — no cloud API key required.",
                         pane: "", waiting: "")
         case .share:
             return Copy(title: "What Freefall sends", body: "", pane: "", waiting: "")
@@ -187,58 +187,39 @@ struct OnboardingView: View {
     // MARK: - Pick a model
 
     var chosen: BrainLaunch.Provider { BrainLaunch.provider(named: state.provider) }
-    var hasKey: Bool { chosen.keyAccount.map { KeychainStore.has(account: $0) } ?? true }
+    var hasKey: Bool { true }
 
     @ViewBuilder var modelPicker: some View {
         HStack(spacing: 8) {
             Picker("", selection: Binding(get: { chosen.name }, set: { name in
                 state.provider = name
                 state.model = BrainLaunch.provider(named: name).defaultModel
-                keyDraft = KeychainDraft()
             })) {
                 ForEach(BrainLaunch.providers, id: \.name) { Text($0.name).tag($0.name) }
             }
-            .labelsHidden().frame(width: 130)
+            .labelsHidden().frame(width: 110)
             .accessibilityLabel("Provider")
             TextField("Model", text: $state.model).font(T.mono).textFieldStyle(.roundedBorder)
                 .accessibilityLabel("Model")
         }
         .padding(.bottom, 8)
-        if let account = chosen.keyAccount {
-            HStack(spacing: 8) {
-                if hasKey && !keyDraft.replacing {
-                    Image(systemName: "checkmark.circle.fill").foregroundStyle(P.landed).font(.system(size: 12))
-                    Text("\(account) saved in Keychain").font(T.callout).foregroundStyle(P.ink2)
-                    Spacer()
-                    Button("Replace") { keyDraft.beginReplacement() }.buttonStyle(LinkButton())
-                } else {
-                    SecureField("Paste your \(chosen.name) key", text: $keyDraft.value).textFieldStyle(.roundedBorder)
-                        .onSubmit(saveKey)
-                    Button("Save", action: saveKey).buttonStyle(SecondaryButton()).disabled(!keyDraft.canSave)
-                }
-            }
-            .padding(.bottom, 6)
+        if chosen.name == "Local" {
+            TextField("Local server URL", text: $state.localServerURL).font(T.mono).textFieldStyle(.roundedBorder)
+                .accessibilityLabel("Local server URL")
+                .padding(.bottom, 6)
         }
-        if keyDraft.saveFailed {
-            Text("Could not save to Keychain. Try again.").font(T.caption).foregroundStyle(P.cutaway)
-        }
-        Text(chosen.keyHint).font(T.caption).foregroundStyle(P.ink3).padding(.bottom, 10)
-        ChatGPTPlanRow(state: state).padding(.bottom, 12)
+        Text(chosen.keyHint).font(T.caption).foregroundStyle(P.ink3).padding(.bottom, 12)
         HStack(spacing: 10) {
-            Button("Continue") { next() }.buttonStyle(PrimaryButton())
-            if !hasKey {
+            Button("Continue") {
+                state.brainSettingsChanged()
+                next()
+            }.buttonStyle(PrimaryButton())
+            if chosen.name != "Demo" {
                 Button("Use the Demo model") {
                     state.provider = "Demo"
                     state.model = "demo"
                 }.buttonStyle(LinkButton())
             }
-        }
-    }
-
-    func saveKey() {
-        guard let account = chosen.keyAccount else { return }
-        if keyDraft.save(using: { KeychainStore.save($0, account: account) }) {
-            state.brainSettingsChanged()
         }
     }
 
@@ -308,8 +289,8 @@ struct OnboardingView: View {
     // MARK: - Art
 
     struct Chip { let name: String; let x: CGFloat; let y: CGFloat }
-    static let chips = [Chip(name: "OpenRouter", x: -150, y: -24), Chip(name: "OpenAI", x: -55, y: 14),
-                        Chip(name: "Anthropic", x: 55, y: -24), Chip(name: "Gemini", x: 150, y: 14),
+    static let chips = [Chip(name: "Ollama", x: -150, y: -24), Chip(name: "vLLM", x: -55, y: 14),
+                        Chip(name: "LM Studio", x: 55, y: -24), Chip(name: "Parakeet", x: 150, y: 14),
                         Chip(name: "Local", x: 0, y: -56)]
 
     func providerChip(_ name: String, x: CGFloat, y: CGFloat) -> some View {

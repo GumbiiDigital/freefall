@@ -24,53 +24,36 @@ public enum BrainLaunch {
         return requested
     }
 
+    public static let defaultLocalServerURL = "http://localhost:11434/v1"
+
     public static let providers: [Provider] = [
-        Provider(name: "OpenRouter", vendor: "openrouter", keyAccount: "OPENROUTER_API_KEY",
-                 defaultModel: "google/gemini-3.1-flash-lite", keyHint: "One key for many models: openrouter.ai/keys"),
-        Provider(name: "OpenAI", vendor: "openai", keyAccount: "OPENAI_API_KEY",
-                 defaultModel: "gpt-6-luna", keyHint: "platform.openai.com/api-keys"),
-        Provider(name: "Anthropic", vendor: "anthropic", keyAccount: "ANTHROPIC_API_KEY",
-                 defaultModel: "claude-haiku-5-5", keyHint: "console.anthropic.com/settings/keys"),
-        Provider(name: "Gemini", vendor: "gemini", keyAccount: "GEMINI_API_KEY",
-                 defaultModel: "gemini-3.1-flash-lite", keyHint: "aistudio.google.com/apikey"),
         Provider(name: "Local", vendor: "ollama", keyAccount: nil,
-                 defaultModel: "qwen2.5vl:7b", keyHint: "Runs on this Mac with Ollama, no key needed"),
-        Provider(name: ChatGPTPlan.providerName, vendor: "chatgpt", keyAccount: nil,
-                 defaultModel: "default", keyHint: "Uses your own Codex CLI (codex login), no API key"),
+                 defaultModel: "Qwen4-35B-A3B-FITQ-4.00bpw",
+                 keyHint: "Runs on your local or tunneled OpenAI-compatible server, no API key needed"),
         Provider(name: "Demo", vendor: "fake", keyAccount: nil,
                  defaultModel: "demo", keyHint: "A scripted model for a first look: no key, no network"),
     ]
 
-    /// Every Keychain account the app can store (Settings > Models > API keys).
+    /// Every Keychain account the app can store (none in local-first mode).
     public static var keyAccounts: [String] { providers.compactMap(\.keyAccount) }
 
-    /// The accounts handed to the brain the app starts: the selected
-    /// provider's key, the Live model's key, and the OpenAI key, which the
-    /// brain uses for push-to-talk speech-to-text and the safety checker (it
-    /// falls back to an offline checker without one). Other saved keys stay
-    /// in the Keychain.
+    /// Keychain accounts handed to the brain (none in local-first mode).
     public static func brainKeyAccounts(provider name: String, liveProvider: String) -> [String] {
-        let liveVendor = liveProvider.split(separator: ":").first.map { $0.lowercased() } ?? ""
-        let liveKey = ["gemini-live": "GEMINI_API_KEY", "gemini": "GEMINI_API_KEY",
-                       "openai-realtime": "OPENAI_API_KEY", "realtime": "OPENAI_API_KEY",
-                       "openai": "OPENAI_API_KEY"][liveVendor]
-        var out: [String] = []
-        for a in [provider(named: name).keyAccount, liveKey, "OPENAI_API_KEY"].compactMap({ $0 }) where !out.contains(a) {
-            out.append(a)
-        }
-        return out
+        _ = (name, liveProvider)
+        return []
     }
 
     /// Environment for the brain the app starts: the app's own environment,
-    /// plus the Keychain keys (child process only; never arguments, files or
-    /// the WebSocket), plus the key names (never values) so the brain can say
-    /// where its key came from, plus the exit-with-app switch: the brain quits
-    /// when the app closes its stdin, so a crashed app never leaves a brain
-    /// with stale keys behind.
-    public static func childEnvironment(base: [String: String], keys: [String: String]) -> [String: String] {
+    /// plus any keys (empty in local-first mode), optional local server base URL,
+    /// and the exit-with-app switch so a crashed app never leaves an orphaned brain.
+    public static func childEnvironment(base: [String: String], keys: [String: String],
+                                        localServerURL: String? = nil) -> [String: String] {
         var env = base
         let given = keys.filter { !$0.value.isEmpty }
         for (k, v) in given { env[k] = v }
+        if let rawURL = localServerURL?.trimmingCharacters(in: .whitespacesAndNewlines), !rawURL.isEmpty {
+            env["FREEFALL_OLLAMA_BASE_URL"] = rawURL
+        }
         env["FREEFALL_APP_KEYS"] = given.keys.sorted().joined(separator: ",")
         env["FREEFALL_EXIT_WITH_APP"] = "1"
         env["PYTHONUNBUFFERED"] = "1"
@@ -115,6 +98,21 @@ public enum BrainLaunch {
 
     public static func provider(named name: String) -> Provider {
         providers.first { $0.name.lowercased() == name.lowercased() } ?? providers[0]
+    }
+
+    /// Coerce persisted provider/model settings into local-first choices.
+    /// Any legacy cloud provider ("OpenAI", "OpenRouter", "ChatGPT plan", ...)
+    /// migrates to "Local" with the Local default model so a leftover cloud
+    /// model id like "gpt-4o" is never sent to a local server.
+    public static func migrateSelection(provider savedProvider: String?, model savedModel: String?) -> (provider: String, model: String) {
+        let rawProvider = (savedProvider ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let rawModel = (savedModel ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let matched = providers.first { $0.name.lowercased() == rawProvider.lowercased() }
+        let resolved = matched ?? providers[0]
+        if matched == nil {
+            return (resolved.name, resolved.defaultModel)
+        }
+        return (resolved.name, rawModel.isEmpty ? resolved.defaultModel : rawModel)
     }
 
     /// "OpenRouter" + "google/gemini-3.1-flash-lite" -> "openrouter:google/gemini-3.1-flash-lite".

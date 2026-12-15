@@ -309,11 +309,9 @@ def doctor_fixes(perms: list[tuple[str, str, str]], key_vendors: set[str], local
         fixes.append("No model is reachable. Set $env:OPENROUTER_API_KEY in PowerShell or start Ollama. "
                      "For an offline demo run freefall run --provider fake:demo --text hi")
     elif not usable:
-        fixes.append("No model is reachable: no API key in the environment and no local server running. Pick one: "
-                     "export OPENROUTER_API_KEY=... (one key, many models), start Ollama (ollama serve), or "
-                     "use your ChatGPT plan: install the Codex CLI, run codex login, then --provider chatgpt:. "
-                     "Using the app instead? Paste the key in Freefall.app > Settings > Models; the app hands it "
-                     "only to the brain it starts, not to this terminal. To try it with no model at all: "
+        fixes.append("No model is reachable: no local server running (checked Ollama :11434, LM Studio :1234, vLLM :8000) "
+                     "and no API key in the environment. Start your local server (e.g. Ollama or an SSH tunnel to Titan/Forge) "
+                     "and set its URL in Freefall.app > Settings > Models, or try an offline scripted run: "
                      "freefall run --provider fake:demo --text hi")
     elif not _vendor_has_key(cfg, cfg.provider):
         env = KEY_ENV_FOR.get(vendor, f"the {vendor} key")
@@ -326,10 +324,16 @@ def doctor_fixes(perms: list[tuple[str, str, str]], key_vendors: set[str], local
 
 def doctor_notes(cfg: Config) -> list[str]:
     """Things that work but could be better. Not problems."""
+    import importlib.util
+
     notes = []
     if not _vendor_has_key(cfg, cfg.decider):
         notes.append(f"The safety checker {cfg.decider} has no key, so Freefall uses the offline 'local' checker. "
                      "That works; set OPENAI_API_KEY for a smarter one.")
+    stt_vendor, _ = split_spec(cfg.stt)
+    if stt_vendor == "parakeet" and importlib.util.find_spec("parakeet_mlx") is None:
+        notes.append("Local Parakeet STT is selected, but parakeet-mlx is not installed in this environment. "
+                     "Install it with: pip install -e '.[parakeet]'")
     return notes
 
 
