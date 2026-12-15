@@ -4,15 +4,20 @@
   groq:<model>        any OpenAI-compatible transcription endpoint via base_urls
   openai-compatible:<model>  a local or self-hosted server; the key is optional
   gemini:<model>      Google Gemini generateContent with inline WAV audio
+  parakeet:<model>    local Apple Silicon MLX Parakeet (parakeet-mlx)
   fake:<text>         returns fixed text (tests)
 """
 from __future__ import annotations
 
+import asyncio
 import base64
 import io
+import os
+import tempfile
+import threading
 import time
 import wave
-from typing import Protocol
+from typing import Any, Callable, Protocol
 
 import httpx
 
@@ -115,6 +120,71 @@ class GeminiTranscription:
         return "".join(parts).strip()
 
 
+DEFAULT_PARAKEET_MODEL = "mlx-community/parakeet-tdt-0.6b-v3"
+_PARAKEET_CACHE: dict[str, Any] = {}
+_PARAKEET_LOCK = threading.Lock()
+
+
+def _load_parakeet(model_id: str) -> Any:
+    try:
+        from parakeet_mlx import from_pretrained
+    except ImportError as exc:
+        raise RuntimeError(
+            "parakeet-mlx is not installed; install it with: pip install -e '.[parakeet]'"
+        ) from exc
+    return from_pretrained(model_id)
+
+
+class ParakeetSTT:
+    """Local Apple Silicon Parakeet speech-to-text via parakeet-mlx."""
+
+    def __init__(self, model: str = "", *, loader: Callable[[str], Any] | None = None):
+        self.model = model or DEFAULT_PARAKEET_MODEL
+        self.name = f"parakeet:{self.model}"
+        self._loader = loader or _load_parakeet
+        self.last_ms = 0.0
+
+    def _get_model_locked(self) -> Any:
+        cached = _PARAKEET_CACHE.get(self.model)
+        if cached is not None:
+            return cached
+        try:
+            loaded = self._loader(self.model)
+        except ImportError as exc:
+            raise RuntimeError(
+                "parakeet-mlx is not installed; install it with: pip install -e '.[parakeet]'"
+            ) from exc
+        _PARAKEET_CACHE[self.model] = loaded
+        return loaded
+
+    def _transcribe_sync(self, pcm: bytes, rate: int) -> str:
+        wav_bytes = pcm_to_wav(pcm, rate)
+        fd, tmp_path = tempfile.mkstemp(prefix="freefall-stt-", suffix=".wav")
+        try:
+            with os.fdopen(fd, "wb") as fh:
+                fh.write(wav_bytes)
+            t0 = time.perf_counter()
+            with _PARAKEET_LOCK:
+                model = self._get_model_locked()
+                result = model.transcribe(tmp_path)
+            self.last_ms = (time.perf_counter() - t0) * 1000
+        finally:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+        text = getattr(result, "text", None)
+        if text is None:
+            text = "" if result is None else str(result)
+        return text.strip()
+
+    async def transcribe(self, pcm: bytes, rate: int) -> str:
+        if not pcm:
+            self.last_ms = 0.0
+            return ""
+        return await asyncio.to_thread(self._transcribe_sync, pcm, rate)
+
+
 class FakeSTT:
     def __init__(self, text: str = ""):
         self.text = text
@@ -138,4 +208,6 @@ def make_stt(spec: str, config: Config) -> STT:
         return OpenAITranscription(model, config.api_key(vendor), config.base_url(vendor), vendor)
     if vendor == "gemini":
         return GeminiTranscription(model, config.api_key("gemini"), config.base_url("gemini"))
+    if vendor == "parakeet":
+        return ParakeetSTT(model)
     raise ValueError(f"unknown STT {spec!r}")
