@@ -1,8 +1,8 @@
-"""Tests for the cached local parakeet-mlx STT adapter."""
+"""Tests for the cached local parakeet-mlx STT adapter (in-memory, zero ffmpeg)."""
 from __future__ import annotations
 
 import asyncio
-import os
+from types import SimpleNamespace
 import pytest
 
 from freefall.audio import stt
@@ -34,34 +34,48 @@ def test_parakeet_empty_pcm_returns_empty_without_loading():
     assert not called
 
 
-def test_parakeet_caches_model_and_cleans_temp_wav():
+def test_parakeet_resamples_caches_model_and_avoids_ffmpeg():
     loads: list[str] = []
-    seen_paths: list[str] = []
+    seen_lengths: list[int] = []
 
     class FakeResult:
         text = "  open calculator  "
 
     class FakeModel:
-        def transcribe(self, path: str):
-            seen_paths.append(path)
-            with open(path, "rb") as fh:
-                assert fh.read(4) == b"RIFF"
-            return FakeResult()
+        preprocessor_config = SimpleNamespace(sample_rate=16000, hop_length=160)
+
+        def generate(self, mel):
+            return [FakeResult()]
 
     def fake_loader(model_id: str):
         loads.append(model_id)
         return FakeModel()
 
+    def fake_logmel(samples, cfg):
+        seen_lengths.append(len(samples))
+        return samples
+
     stt._PARAKEET_CACHE.clear()
+    # 0.1s at 24 kHz = 2400 samples -> resampled to 1600 samples at 16 kHz
     pcm = b"\x00\x01" * 2400
-    e1 = stt.ParakeetSTT("unit-parakeet", loader=fake_loader)
-    e2 = stt.ParakeetSTT("unit-parakeet", loader=fake_loader)
+    e1 = stt.ParakeetSTT("unit-parakeet", loader=fake_loader, logmel=fake_logmel)
+    e2 = stt.ParakeetSTT("unit-parakeet", loader=fake_loader, logmel=fake_logmel)
     assert asyncio.run(e1.transcribe(pcm, 24000)) == "open calculator"
     assert asyncio.run(e2.transcribe(pcm, 24000)) == "open calculator"
     assert loads == ["unit-parakeet"]
-    assert len(seen_paths) == 2
-    for p in seen_paths:
-        assert not os.path.exists(p)
+    assert seen_lengths == [1600, 1600]
+
+
+def test_parakeet_short_audio_below_hop_length_returns_empty():
+    class FakeModel:
+        preprocessor_config = SimpleNamespace(sample_rate=16000, hop_length=160)
+
+        def generate(self, _mel):
+            raise AssertionError("generate must not be called on too-short audio")
+
+    stt._PARAKEET_CACHE.clear()
+    engine = stt.ParakeetSTT("short-parakeet", loader=lambda _: FakeModel(), logmel=lambda s, _: s)
+    assert asyncio.run(engine.transcribe(b"\x01\x00" * 50, 24000)) == ""
 
 
 def test_parakeet_missing_dependency_error():
@@ -72,4 +86,4 @@ def test_parakeet_missing_dependency_error():
 
     engine = stt.ParakeetSTT("missing-model", loader=missing)
     with pytest.raises(RuntimeError, match="parakeet-mlx"):
-        asyncio.run(engine.transcribe(b"\x01\x00" * 100, 24000))
+        asyncio.run(engine.transcribe(b"\x01\x00" * 1000, 24000))

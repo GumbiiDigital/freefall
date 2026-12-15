@@ -12,8 +12,6 @@ from __future__ import annotations
 import asyncio
 import base64
 import io
-import os
-import tempfile
 import threading
 import time
 import wave
@@ -135,13 +133,42 @@ def _load_parakeet(model_id: str) -> Any:
     return from_pretrained(model_id)
 
 
-class ParakeetSTT:
-    """Local Apple Silicon Parakeet speech-to-text via parakeet-mlx."""
+def _pcm_to_float_samples(pcm: bytes, src_rate: int, dst_rate: int):
+    import numpy as np
 
-    def __init__(self, model: str = "", *, loader: Callable[[str], Any] | None = None):
+    usable = len(pcm) - (len(pcm) % 2)
+    if usable <= 0:
+        return np.zeros(0, dtype=np.float32)
+    samples = np.frombuffer(pcm[:usable], dtype="<i2").astype(np.float32) / 32768.0
+    if src_rate <= 0 or dst_rate <= 0 or src_rate == dst_rate or len(samples) < 2:
+        return samples
+    out_len = max(1, int(round(len(samples) * dst_rate / src_rate)))
+    x_old = np.linspace(0.0, 1.0, len(samples), endpoint=False)
+    x_new = np.linspace(0.0, 1.0, out_len, endpoint=False)
+    return np.interp(x_new, x_old, samples).astype(np.float32)
+
+
+def _parakeet_logmel(samples: Any, preprocessor_config: Any) -> Any:
+    import mlx.core as mx
+    from parakeet_mlx.audio import get_logmel
+
+    return get_logmel(mx.array(samples, dtype=mx.float32), preprocessor_config)
+
+
+class ParakeetSTT:
+    """Local Apple Silicon Parakeet speech-to-text via parakeet-mlx (in-memory, no ffmpeg)."""
+
+    def __init__(
+        self,
+        model: str = "",
+        *,
+        loader: Callable[[str], Any] | None = None,
+        logmel: Callable[[Any, Any], Any] | None = None,
+    ):
         self.model = model or DEFAULT_PARAKEET_MODEL
         self.name = f"parakeet:{self.model}"
         self._loader = loader or _load_parakeet
+        self._logmel = logmel or _parakeet_logmel
         self.last_ms = 0.0
 
     def _get_model_locked(self) -> Any:
@@ -158,21 +185,20 @@ class ParakeetSTT:
         return loaded
 
     def _transcribe_sync(self, pcm: bytes, rate: int) -> str:
-        wav_bytes = pcm_to_wav(pcm, rate)
-        fd, tmp_path = tempfile.mkstemp(prefix="freefall-stt-", suffix=".wav")
-        try:
-            with os.fdopen(fd, "wb") as fh:
-                fh.write(wav_bytes)
-            t0 = time.perf_counter()
-            with _PARAKEET_LOCK:
-                model = self._get_model_locked()
-                result = model.transcribe(tmp_path)
-            self.last_ms = (time.perf_counter() - t0) * 1000
-        finally:
-            try:
-                os.unlink(tmp_path)
-            except OSError:
-                pass
+        t0 = time.perf_counter()
+        with _PARAKEET_LOCK:
+            model = self._get_model_locked()
+            cfg = getattr(model, "preprocessor_config", None)
+            target_rate = getattr(cfg, "sample_rate", 16000)
+            hop_length = getattr(cfg, "hop_length", 160)
+            samples = _pcm_to_float_samples(pcm, rate, target_rate)
+            if len(samples) < hop_length:
+                self.last_ms = (time.perf_counter() - t0) * 1000
+                return ""
+            mel = self._logmel(samples, cfg)
+            results = model.generate(mel)
+        self.last_ms = (time.perf_counter() - t0) * 1000
+        result = results[0] if isinstance(results, (list, tuple)) and results else results
         text = getattr(result, "text", None)
         if text is None:
             text = "" if result is None else str(result)
