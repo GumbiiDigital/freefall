@@ -4,32 +4,33 @@ import Testing
 @Suite struct BrainLaunchTests {
     static let fake = "sk-or-v1-" + String(repeating: "x", count: 16)  // synthetic, built at runtime
     @Test func providerSpecUsesModelOrDefault() {
-        #expect(BrainLaunch.spec(provider: "OpenRouter", model: "google/gemini-3.1-flash-lite") == "openrouter:google/gemini-3.1-flash-lite")
-        #expect(BrainLaunch.spec(provider: "Anthropic", model: "  ") == "anthropic:claude-haiku-5-5")
+        #expect(BrainLaunch.providers.map(\.name) == ["Local", "Demo"])
+        #expect(BrainLaunch.keyAccounts.isEmpty)
+        #expect(BrainLaunch.spec(provider: "Local", model: "") == "ollama:Qwen4-35B-A3B-FITQ-4.00bpw")
         #expect(BrainLaunch.spec(provider: "Local", model: "llava") == "ollama:llava")
         #expect(BrainLaunch.spec(provider: "Demo", model: "") == "fake:demo")
-        #expect(BrainLaunch.spec(provider: "openai", model: "gpt-6-luna") == "openai:gpt-6-luna")
-        #expect(BrainLaunch.keyAccounts == ["OPENROUTER_API_KEY", "OPENAI_API_KEY", "ANTHROPIC_API_KEY", "GEMINI_API_KEY"])
+        // Legacy cloud provider names fall back cleanly to Local.
+        #expect(BrainLaunch.provider(named: "OpenAI").name == "Local")
+        #expect(BrainLaunch.provider(named: "ChatGPT plan").name == "Local")
         #expect(BrainLaunch.provider(named: "Demo").keyAccount == nil)
     }
 
-    @Test func brainGetsTheSelectedProvidersKeyNotEveryKey() {
-        #expect(BrainLaunch.brainKeyAccounts(provider: "OpenRouter", liveProvider: "gemini-live:gemini-4-live")
-            == ["OPENROUTER_API_KEY", "GEMINI_API_KEY", "OPENAI_API_KEY"])
-        #expect(BrainLaunch.brainKeyAccounts(provider: "Anthropic", liveProvider: "openai-realtime:gpt-realtime")
-            == ["ANTHROPIC_API_KEY", "OPENAI_API_KEY"])
-        #expect(BrainLaunch.brainKeyAccounts(provider: "Demo", liveProvider: "gemini-live:x") == ["GEMINI_API_KEY", "OPENAI_API_KEY"])
-        #expect(!BrainLaunch.brainKeyAccounts(provider: "OpenAI", liveProvider: "openai:x").contains("OPENROUTER_API_KEY"))
+    @Test func brainGetsNoCloudKeysInLocalFirstMode() {
+        #expect(BrainLaunch.brainKeyAccounts(provider: "Local", liveProvider: "gemini-live:gemini-4-live").isEmpty)
+        #expect(BrainLaunch.brainKeyAccounts(provider: "Demo", liveProvider: "openai-realtime:gpt-realtime").isEmpty)
     }
 
-    @Test func childEnvironmentCarriesKeysAndOnlyTheirNames() {
+    @Test func childEnvironmentCarriesLocalServerURLAndKeys() {
         let env = BrainLaunch.childEnvironment(base: ["PATH": "/usr/bin", "OPENAI_API_KEY": "inherited"],
-                                               keys: ["OPENROUTER_API_KEY": Self.fake, "OPENAI_API_KEY": ""])
+                                               keys: ["OPENROUTER_API_KEY": Self.fake, "OPENAI_API_KEY": ""],
+                                               localServerURL: "http://127.0.0.1:8000/v1")
         #expect(env["OPENROUTER_API_KEY"] == Self.fake)
         #expect(env["OPENAI_API_KEY"] == "inherited")  // an empty Keychain value never blanks the environment
         #expect(env["FREEFALL_APP_KEYS"] == "OPENROUTER_API_KEY")
+        #expect(env["FREEFALL_OLLAMA_BASE_URL"] == "http://127.0.0.1:8000/v1")
         #expect(env["FREEFALL_EXIT_WITH_APP"] == "1" && env["PYTHONUNBUFFERED"] == "1" && env["PATH"] == "/usr/bin")
         #expect(BrainLaunch.childEnvironment(base: [:], keys: [:])["FREEFALL_APP_KEYS"] == "")
+        #expect(BrainLaunch.childEnvironment(base: [:], keys: [:], localServerURL: "   ")["FREEFALL_OLLAMA_BASE_URL"] == nil)
     }
 
     @Test func keyFingerprintChangesWithTheKey() {
@@ -39,10 +40,10 @@ import Testing
         #expect(a != BrainLaunch.fingerprint([:]))
     }
 
-    @Test func externalBrainNoteSaysKeysStayInTheApp() {
-        let n = BrainLaunch.externalBrainNote(brainURL: "ws://127.0.0.1:8765/v1/session", provider: "OpenRouter", keySaved: true)
-        #expect(n.contains("already running") && n.contains("started outside the app") && n.contains("OPENROUTER_API_KEY"))
-        #expect(!BrainLaunch.externalBrainNote(brainURL: "u", provider: "OpenRouter", keySaved: false).contains("outside the app"))
+    @Test func externalBrainNoteUsesPlainLocalText() {
+        let n = BrainLaunch.externalBrainNote(brainURL: "ws://127.0.0.1:8765/v1/session", provider: "Local", keySaved: false)
+        #expect(n.contains("already running"))
+        #expect(!n.contains("key"))
         #expect(!BrainLaunch.externalBrainNote(brainURL: "u", provider: "Demo", keySaved: true).contains("key"))
     }
 

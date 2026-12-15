@@ -140,12 +140,21 @@ struct SettingsView: View {
                         state.brainSettingsChanged()
                     })) {
                         ForEach(BrainLaunch.providers, id: \.name) { Text($0.name).tag($0.name) }
-                    }.labelsHidden().frame(width: 110)
-                    TextField("", text: $state.model).font(T.mono).textFieldStyle(.roundedBorder).frame(width: 130)
+                    }.labelsHidden().frame(width: 90)
+                    TextField("", text: $state.model).font(T.mono).textFieldStyle(.roundedBorder).frame(width: 220)
                         .onSubmit { state.brainSettingsChanged() }
                 }
             }
-            ChatGPTPlanRow(state: state)
+            if state.provider == "Local" {
+                LabeledContent("Local server URL") {
+                    TextField(BrainLaunch.defaultLocalServerURL, text: $state.localServerURL)
+                        .font(T.mono).textFieldStyle(.roundedBorder).frame(width: 260)
+                        .onSubmit { state.brainSettingsChanged() }
+                }
+            }
+            LabeledContent("") {
+                Button("Apply & Restart Brain") { state.brainSettingsChanged() }
+            }
         }
     }
 
@@ -164,35 +173,11 @@ struct SettingsView: View {
         }
     }
 
-    @State var keyDraft = KeychainDraft()
-    @State var keyAccount = "OPENAI_API_KEY"
-
     var models: some View {
         Form {
             brainSection
-            Section(header: FormHeader("API keys")) {
-                Picker("Key", selection: $keyAccount) {
-                    ForEach(BrainLaunch.keyAccounts, id: \.self) { Text($0).font(T.mono) }
-                }
-                .onChange(of: keyAccount) { _, _ in
-                    keyDraft = KeychainDraft()
-                }
-                if KeychainStore.has(account: keyAccount) && !keyDraft.replacing {
-                    LabeledContent("Saved in Keychain") {
-                        Button("Replace") { keyDraft.beginReplacement() }
-                    }
-                } else {
-                    HStack {
-                        SecureField("Paste the key", text: $keyDraft.value)
-                        Button("Save") {
-                            if keyDraft.save(using: { KeychainStore.save($0, account: keyAccount) }) {
-                                state.brainSettingsChanged()
-                            }
-                        }.disabled(!keyDraft.canSave)
-                    }
-                }
-                if keyDraft.saveFailed { Text("Could not save to Keychain. Try again.").foregroundStyle(.red) }
-                Text("Keys stay in your login Keychain. Freefall hands the selected model's key (and the OpenAI key, for voice) only to the brain it starts on this Mac, as that process's environment: never over the network, never to files or logs. Saving a key or changing the model restarts that brain. A brain you start yourself, or a remote one, uses its own environment.")
+            Section(header: FormHeader("Local-first mode")) {
+                Text("Freefall runs 100% locally with no cloud API keys. Vision planning connects to your local or SSH-tunneled OpenAI-compatible server, speech-to-text uses on-device Parakeet (MLX), and spoken replies run on this Mac.")
                     .font(T.callout).foregroundStyle(P.ink2)
             }
         }
@@ -278,19 +263,9 @@ struct SettingsView: View {
             }
             Section(header: FormHeader("Spoken replies")) {
                 Toggle("Speak replies", isOn: $state.voiceOn)
-                Picker("Voice engine", selection: $state.voiceEngine) {
-                    Text("On this Mac").tag(SpeechSettings.Engine.system)
-                    Text("OpenAI (cloud)").tag(SpeechSettings.Engine.openai)
-                }
-                .disabled(!state.voiceOn)
-                .onChange(of: state.voiceEngine) { _, _ in state.voiceName = "" }
                 Picker("Voice", selection: $state.voiceName) {
                     Text("Default").tag("")
-                    if state.voiceEngine == .system {
-                        ForEach(SystemSpeech.voices, id: \.id) { v in Text(v.name).tag(v.id) }
-                    } else {
-                        ForEach(SpeechSettings.cloudVoices, id: \.self) { Text($0.capitalized).tag($0) }
-                    }
+                    ForEach(SystemSpeech.voices, id: \.id) { v in Text(v.name).tag(v.id) }
                 }
                 .disabled(!state.voiceOn)
                 HStack {
@@ -301,11 +276,7 @@ struct SettingsView: View {
                     Text("Fast").font(T.caption).foregroundStyle(P.ink3)
                 }
                 .disabled(!state.voiceOn)
-                Text(state.voiceEngine == .system
-                     ? "Spoken on this Mac: no key, nothing leaves your computer. The talk keys or Esc stop it at once."
-                     : (KeychainStore.has(account: "OPENAI_API_KEY")
-                        ? "Each reply's text goes to OpenAI with your OpenAI key and plays as it streams. The talk keys or Esc stop it at once."
-                        : "Needs an OpenAI key (Settings > Models). Until then replies are spoken on this Mac."))
+                Text("Spoken on this Mac: no key, nothing leaves your computer. The talk keys or Esc stop it at once.")
                     .font(T.callout).foregroundStyle(P.ink2)
             }
         }

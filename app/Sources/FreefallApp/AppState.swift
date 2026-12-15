@@ -114,6 +114,7 @@ final class AppState: ObservableObject {
         }
     }
     @Published var brainURL: String { didSet { defaults.set(brainURL, forKey: "brainURL") } }
+    @Published var localServerURL: String { didSet { defaults.set(localServerURL, forKey: "localServerURL") } }
     @Published var provider: String { didSet { defaults.set(provider, forKey: "provider") } }
     @Published var model: String { didSet { defaults.set(model, forKey: "model") } }
     @Published var driveConsent: Bool { didSet { defaults.set(driveConsent, forKey: "driveConsent"); if !driveConsent && mode == .drive { mode = .background } } }
@@ -171,7 +172,7 @@ final class AppState: ObservableObject {
 
     /// The running session keeps its engine; swap it for the new settings.
     func speechChanged() {
-        session?.setSpeech(speechSettings, key: { KeychainStore.read(account: "OPENAI_API_KEY") })
+        session?.setSpeech(speechSettings, key: { nil })
     }
 
     @Published var status: ConnectionStatus = .off
@@ -207,8 +208,17 @@ final class AppState: ObservableObject {
         let d = UserDefaults.standard
         mode = InputMode(rawValue: d.string(forKey: "mode") ?? "") ?? .background
         brainURL = d.string(forKey: "brainURL") ?? Freefall.defaultBrainURL
-        provider = d.string(forKey: "provider") ?? "OpenAI"
-        model = d.string(forKey: "model") ?? "gpt-6-luna"
+        localServerURL = d.string(forKey: "localServerURL") ?? BrainLaunch.defaultLocalServerURL
+        let savedProvider = d.string(forKey: "provider") ?? "Local"
+        let resolvedProvider = BrainLaunch.provider(named: savedProvider)
+        provider = resolvedProvider.name
+        let savedModel = d.string(forKey: "model") ?? ""
+        let legacyCloudModels: Set<String> = ["", "default", "gpt-6-luna", "google/gemini-3.1-flash-lite", "claude-haiku-5-5", "gemini-3.1-flash-lite"]
+        if savedProvider.lowercased() != resolvedProvider.name.lowercased() && legacyCloudModels.contains(savedModel) {
+            model = resolvedProvider.defaultModel
+        } else {
+            model = savedModel.isEmpty ? resolvedProvider.defaultModel : savedModel
+        }
         driveConsent = d.bool(forKey: "driveConsent")
         confirmRisky = d.object(forKey: "confirmRisky") as? Bool ?? true
         countdown = d.object(forKey: "countdown") as? Int ?? 3
@@ -223,7 +233,7 @@ final class AppState: ObservableObject {
         liveProvider = LiveProviders.forApp(d.string(forKey: "liveProvider"))
         autoStartBrain = d.object(forKey: "autoStartBrain") as? Bool ?? true
         voiceOn = d.object(forKey: "voiceOn") as? Bool ?? true
-        voiceEngine = SpeechSettings.Engine(rawValue: d.string(forKey: "voiceEngine") ?? "") ?? .system  // cloud is opt-in
+        voiceEngine = .system  // local-first: always speak on this Mac
         voiceName = d.string(forKey: "voiceName") ?? ""
         voiceRate = d.object(forKey: "voiceRate") as? Double ?? 0.5
         pointerTolerance = PointerTolerance(rawValue: d.string(forKey: "pointerTolerance") ?? "") ?? .standard
@@ -249,11 +259,13 @@ final class AppState: ObservableObject {
     /// safety check).
     func recipients(includeLive: Bool) -> [String] {
         Disclosure.recipients(provider: provider, model: model, liveProvider: includeLive ? LiveProviders.forApp(liveProvider) : nil,
-                              openAIKey: KeychainStore.has(account: "OPENAI_API_KEY"), localBaseURL: localBaseURL)
+                              openAIKey: false, localBaseURL: localBaseURL)
     }
 
-    /// Where the Local (Ollama) model runs, as the brain will read it.
+    /// Where the Local model runs, as the brain will read it.
     var localBaseURL: String? {
+        let trimmed = localServerURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmed.isEmpty { return trimmed }
         let config = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".config/freefall/config.toml")
         return Disclosure.ollamaBaseURL(env: ProcessInfo.processInfo.environment,
                                         configText: try? String(contentsOf: config, encoding: .utf8))
@@ -373,8 +385,8 @@ final class AppState: ObservableObject {
             return
         }
         brainNote = brain.running ? nil : "Starting the brain"
-        let accounts = keyAccountsForBrain
-        brain.ensure(brainURL: url.absoluteString, providerSpec: providerSpec, keys: { KeychainStore.keys(for: accounts) }) { [weak self] outcome in
+        brain.ensure(brainURL: url.absoluteString, providerSpec: providerSpec,
+                     localServerURL: localServerURL, keys: { [:] }) { [weak self] outcome in
             // A newer connect() owns the session now; this completion is stale.
             guard let self, self.connectionAttempt == attempt else { return }
             switch outcome {
@@ -428,7 +440,7 @@ final class AppState: ObservableObject {
         cfg.speakLive = true
         cfg.speech = speechSettings
         // Read only when the cloud voice is picked; it stays in this process.
-        cfg.speechKey = { KeychainStore.read(account: "OPENAI_API_KEY") }
+        cfg.speechKey = { nil }
         let s = ClientSession(config: cfg, overlay: overlay)
         s.events.connected = { [weak self, weak s] c in
             guard let self, let s, self.session === s else { return }

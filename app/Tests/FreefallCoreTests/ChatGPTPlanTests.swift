@@ -3,16 +3,12 @@ import Testing
 @testable import FreefallCore
 
 @Suite struct ChatGPTPlanTests {
-    @Test func providerIsKeyFreeNotScriptedAndNotTheDefault() {
+    @Test func chatGPTPlanIsRemovedFromLocalFirstProviders() {
         let p = BrainLaunch.provider(named: ChatGPTPlan.providerName)
-        #expect(p.vendor == "chatgpt" && p.keyAccount == nil && !p.scripted)
-        #expect(BrainLaunch.spec(provider: p.name, model: "") == "chatgpt:default")
-        #expect(BrainLaunch.providers[0].name != ChatGPTPlan.providerName)  // off unless picked
-        #expect(!BrainLaunch.keyAccounts.contains { $0.contains("CODEX") || $0.contains("CHATGPT") })
-        // No Codex credential goes to the brain: only the usual accounts.
-        #expect(BrainLaunch.brainKeyAccounts(provider: p.name, liveProvider: "gemini-live:x") ==
-                ["GEMINI_API_KEY", "OPENAI_API_KEY"])
-        // A real planner: real modes stay available (the gate still checks every line).
+        #expect(p.name == "Local" && p.vendor == "ollama" && p.keyAccount == nil && !p.scripted)
+        #expect(!BrainLaunch.providers.contains { $0.name == ChatGPTPlan.providerName })
+        #expect(BrainLaunch.keyAccounts.isEmpty)
+        #expect(BrainLaunch.brainKeyAccounts(provider: p.name, liveProvider: "gemini-live:x").isEmpty)
         #expect(BrainLaunch.effectiveMode(requested: .background, provider: p.name, driveConsent: false) == .background)
     }
 
