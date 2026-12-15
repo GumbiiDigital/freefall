@@ -100,6 +100,21 @@ public enum BrainLaunch {
         providers.first { $0.name.lowercased() == name.lowercased() } ?? providers[0]
     }
 
+    /// Coerce persisted provider/model settings into local-first choices.
+    /// Any legacy cloud provider ("OpenAI", "OpenRouter", "ChatGPT plan", ...)
+    /// migrates to "Local" with the Local default model so a leftover cloud
+    /// model id like "gpt-4o" is never sent to a local server.
+    public static func migrateSelection(provider savedProvider: String?, model savedModel: String?) -> (provider: String, model: String) {
+        let rawProvider = (savedProvider ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let rawModel = (savedModel ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let matched = providers.first { $0.name.lowercased() == rawProvider.lowercased() }
+        let resolved = matched ?? providers[0]
+        if matched == nil {
+            return (resolved.name, resolved.defaultModel)
+        }
+        return (resolved.name, rawModel.isEmpty ? resolved.defaultModel : rawModel)
+    }
+
     /// "OpenRouter" + "google/gemini-3.1-flash-lite" -> "openrouter:google/gemini-3.1-flash-lite".
     public static func spec(provider name: String, model: String) -> String {
         let p = provider(named: name)

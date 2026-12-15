@@ -29,3 +29,23 @@ def test_line_parser_keeps_normal_quoted_text_intact():
     cmds = p.feed('say "Hello world"\n') + p.flush()
     assert len(cmds) == 1
     assert cmds[0].args["text"] == "Hello world"
+
+
+def test_parse_line_strips_tool_call_inside_backticks_and_bullets():
+    c1 = parse_line("`<tool_call>click 420 180</tool_call>`")
+    assert c1 is not None and c1.verb == "click"
+    assert c1.args["x"] == 420 and c1.args["y"] == 180
+
+    c2 = parse_line("- <tool_call>click 420 180</tool_call>")
+    assert c2 is not None and c2.verb == "click"
+    assert c2.args["x"] == 420 and c2.args["y"] == 180
+
+
+def test_doctor_notes_flags_missing_parakeet_package(monkeypatch):
+    import importlib.util
+    from freefall.cli import doctor_notes
+
+    real_find = importlib.util.find_spec
+    monkeypatch.setattr(importlib.util, "find_spec", lambda name, *a, **kw: None if name == "parakeet_mlx" else real_find(name, *a, **kw))
+    notes = doctor_notes(Config())
+    assert any("parakeet-mlx" in n for n in notes)

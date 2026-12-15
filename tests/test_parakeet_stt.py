@@ -87,3 +87,58 @@ def test_parakeet_missing_dependency_error():
     engine = stt.ParakeetSTT("missing-model", loader=missing)
     with pytest.raises(RuntimeError, match="parakeet-mlx"):
         asyncio.run(engine.transcribe(b"\x01\x00" * 1000, 24000))
+
+
+def test_parakeet_single_byte_pcm_returns_empty_without_loading():
+    called = False
+
+    def fail_loader(_model):
+        nonlocal called
+        called = True
+        raise AssertionError("loader should not run for <2 byte PCM")
+
+    engine = stt.ParakeetSTT("tiny-pcm", loader=fail_loader)
+    assert asyncio.run(engine.transcribe(b"\x00", 24000)) == ""
+    assert not called
+
+
+def test_parakeet_zero_frame_mel_returns_empty_without_calling_generate():
+    class FakeMel:
+        shape = (1, 0, 128)
+
+    class FakeModel:
+        preprocessor_config = SimpleNamespace(sample_rate=16000, hop_length=160)
+
+        def generate(self, _mel):
+            raise AssertionError("generate must not be called on 0-frame mel")
+
+    stt._PARAKEET_CACHE.clear()
+    engine = stt.ParakeetSTT("zero-mel", loader=lambda _: FakeModel(), logmel=lambda _s, _c: FakeMel())
+    # 165 samples at 16 kHz passes >= hop_length (160) but can yield a 0-frame mel
+    assert asyncio.run(engine.transcribe(b"\x01\x00" * 165, 16000)) == ""
+
+
+def test_load_parakeet_evaluates_lazy_parameters(monkeypatch):
+    import sys
+    import types
+
+    eval_calls = []
+
+    class FakeModel:
+        def parameters(self):
+            return {"w": "lazy-tensor"}
+
+    fake_pm = types.ModuleType("parakeet_mlx")
+    fake_pm.from_pretrained = lambda model_id: FakeModel()
+    fake_mx = types.ModuleType("mlx.core")
+    fake_mx.eval = lambda params: eval_calls.append(params)
+    fake_mlx = types.ModuleType("mlx")
+    fake_mlx.core = fake_mx
+
+    monkeypatch.setitem(sys.modules, "parakeet_mlx", fake_pm)
+    monkeypatch.setitem(sys.modules, "mlx", fake_mlx)
+    monkeypatch.setitem(sys.modules, "mlx.core", fake_mx)
+
+    model = stt._load_parakeet("dummy-model")
+    assert isinstance(model, FakeModel)
+    assert eval_calls == [{"w": "lazy-tensor"}]

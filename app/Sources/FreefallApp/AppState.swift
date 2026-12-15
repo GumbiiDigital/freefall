@@ -209,16 +209,11 @@ final class AppState: ObservableObject {
         mode = InputMode(rawValue: d.string(forKey: "mode") ?? "") ?? .background
         brainURL = d.string(forKey: "brainURL") ?? Freefall.defaultBrainURL
         localServerURL = d.string(forKey: "localServerURL") ?? BrainLaunch.defaultLocalServerURL
-        let savedProvider = d.string(forKey: "provider") ?? "Local"
-        let resolvedProvider = BrainLaunch.provider(named: savedProvider)
-        provider = resolvedProvider.name
-        let savedModel = d.string(forKey: "model") ?? ""
-        let legacyCloudModels: Set<String> = ["", "default", "gpt-6-luna", "google/gemini-3.1-flash-lite", "claude-haiku-5-5", "gemini-3.1-flash-lite"]
-        if savedProvider.lowercased() != resolvedProvider.name.lowercased() && legacyCloudModels.contains(savedModel) {
-            model = resolvedProvider.defaultModel
-        } else {
-            model = savedModel.isEmpty ? resolvedProvider.defaultModel : savedModel
-        }
+        let migrated = BrainLaunch.migrateSelection(provider: d.string(forKey: "provider"), model: d.string(forKey: "model"))
+        provider = migrated.provider
+        model = migrated.model
+        if d.string(forKey: "provider") != migrated.provider { d.set(migrated.provider, forKey: "provider") }
+        if d.string(forKey: "model") != migrated.model { d.set(migrated.model, forKey: "model") }
         driveConsent = d.bool(forKey: "driveConsent")
         confirmRisky = d.object(forKey: "confirmRisky") as? Bool ?? true
         countdown = d.object(forKey: "countdown") as? Int ?? 3
@@ -234,6 +229,9 @@ final class AppState: ObservableObject {
         autoStartBrain = d.object(forKey: "autoStartBrain") as? Bool ?? true
         voiceOn = d.object(forKey: "voiceOn") as? Bool ?? true
         voiceEngine = .system  // local-first: always speak on this Mac
+        if d.string(forKey: "voiceEngine") != SpeechSettings.Engine.system.rawValue {
+            d.set(SpeechSettings.Engine.system.rawValue, forKey: "voiceEngine")
+        }
         voiceName = d.string(forKey: "voiceName") ?? ""
         voiceRate = d.object(forKey: "voiceRate") as? Double ?? 0.5
         pointerTolerance = PointerTolerance(rawValue: d.string(forKey: "pointerTolerance") ?? "") ?? .standard
@@ -404,10 +402,10 @@ final class AppState: ObservableObject {
         }
     }
 
-    /// A key or the model changed: restart the brain we started so it picks them up.
+    /// The model or local server URL changed: restart or start the brain so it picks them up.
     func brainSettingsChanged() {
         guard brain.running else {
-            if session != nil { connect() }  // re-apply the effective mode (Demo = dry run)
+            if session != nil || disclosureAccepted { connect() }
             return
         }
         DispatchQueue.global().async { [self] in

@@ -125,12 +125,19 @@ _PARAKEET_LOCK = threading.Lock()
 
 def _load_parakeet(model_id: str) -> Any:
     try:
+        import mlx.core as mx
         from parakeet_mlx import from_pretrained
     except ImportError as exc:
         raise RuntimeError(
             "parakeet-mlx is not installed; install it with: pip install -e '.[parakeet]'"
         ) from exc
-    return from_pretrained(model_id)
+    model = from_pretrained(model_id)
+    # Materialize lazy weight casts on the loading thread so later calls from
+    # other ThreadPoolExecutor worker threads never reference a foreign stream.
+    params = getattr(model, "parameters", None)
+    if callable(params):
+        mx.eval(params())
+    return model
 
 
 def _pcm_to_float_samples(pcm: bytes, src_rate: int, dst_rate: int):
@@ -196,8 +203,12 @@ class ParakeetSTT:
                 self.last_ms = (time.perf_counter() - t0) * 1000
                 return ""
             mel = self._logmel(samples, cfg)
+            shape = getattr(mel, "shape", None)
+            if shape is not None and len(shape) >= 2 and shape[1] == 0:
+                self.last_ms = (time.perf_counter() - t0) * 1000
+                return ""
             results = model.generate(mel)
-        self.last_ms = (time.perf_counter() - t0) * 1000
+            self.last_ms = (time.perf_counter() - t0) * 1000
         result = results[0] if isinstance(results, (list, tuple)) and results else results
         text = getattr(result, "text", None)
         if text is None:
@@ -205,7 +216,7 @@ class ParakeetSTT:
         return text.strip()
 
     async def transcribe(self, pcm: bytes, rate: int) -> str:
-        if not pcm:
+        if len(pcm) < 2:
             self.last_ms = 0.0
             return ""
         return await asyncio.to_thread(self._transcribe_sync, pcm, rate)

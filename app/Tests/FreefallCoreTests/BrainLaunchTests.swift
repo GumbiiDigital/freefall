@@ -15,6 +15,17 @@ import Testing
         #expect(BrainLaunch.provider(named: "Demo").keyAccount == nil)
     }
 
+    @Test func migrateSelectionResetsCustomCloudModelsButKeepsLocalModels() {
+        let a = BrainLaunch.migrateSelection(provider: "OpenAI", model: "gpt-4o")
+        #expect(a.provider == "Local" && a.model == "Qwen4-35B-A3B-FITQ-4.00bpw")
+        let b = BrainLaunch.migrateSelection(provider: "OpenRouter", model: "anthropic/claude-sonnet-4")
+        #expect(b.provider == "Local" && b.model == "Qwen4-35B-A3B-FITQ-4.00bpw")
+        let c = BrainLaunch.migrateSelection(provider: "Local", model: "my-custom-vlm:latest")
+        #expect(c.provider == "Local" && c.model == "my-custom-vlm:latest")
+        let d = BrainLaunch.migrateSelection(provider: "Demo", model: "")
+        #expect(d.provider == "Demo" && d.model == "demo")
+    }
+
     @Test func brainGetsNoCloudKeysInLocalFirstMode() {
         #expect(BrainLaunch.brainKeyAccounts(provider: "Local", liveProvider: "gemini-live:gemini-4-live").isEmpty)
         #expect(BrainLaunch.brainKeyAccounts(provider: "Demo", liveProvider: "openai-realtime:gpt-realtime").isEmpty)

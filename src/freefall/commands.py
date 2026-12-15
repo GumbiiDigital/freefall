@@ -183,6 +183,7 @@ def _clean(line: str) -> str:
     s = _TOOL_CALL_EDGE[1].sub("", s).strip()
     s = _PREFIX.sub("", s, count=1)
     s = s.rstrip("`").strip()
+    s = _TOOL_CALL_EDGE[0].sub("", s)
     s = _TOOL_CALL_EDGE[1].sub("", s).strip()
     # click(10, 20) / click 10,20 -> click 10 20
     s = re.sub(r"^([A-Za-z_]+)\((.*)\)\s*;?$", r"\1 \2", s)
