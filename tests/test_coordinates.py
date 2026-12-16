@@ -112,6 +112,7 @@ def test_provider_conventions():
     cfg = Config()
     assert coordinate_space(get_provider("gemini:gemini-3.1-flash-lite", cfg)) == NORM1000
     assert coordinate_space(get_provider("openrouter:google/gemini-3.1-flash-lite", cfg)) == NORM1000
+    assert coordinate_space(get_provider("vllm:thinkingmachines/Inkling-2-Mini", cfg)) == NORM1000
     assert coordinate_space(get_provider("openrouter:anthropic/claude-haiku-5-5", cfg)) == PIXELS
     assert coordinate_space(get_provider("ollama:qwen2.5vl", cfg)) == PIXELS
     assert coordinate_space(get_provider("gemini-computer-use:gemini-3-computer-use", cfg)) == PIXELS

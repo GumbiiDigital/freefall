@@ -1,0 +1,42 @@
+{
+  "model_name": "unsloth/Inkling-2-Mini-unsloth-bnb-4bit",
+  "lora_r": 32,
+  "lora_alpha": 32,
+  "finetune_vision": true,
+  "train_samples": 19153,
+  "global_step": 600,
+  "train_loss": 0.9291,
+  "train_minutes": 284.65,
+  "peak_vram_gb": 58.01,
+  "step0_val": {
+    "val_n": 50,
+    "bbox_n": 32,
+    "bbox_hit": 0,
+    "bbox_hit_pct": 0.0,
+    "non_bbox_n": 18,
+    "non_bbox_exact_pct": 0.0,
+    "strict_grammar_pct": 0.0,
+    "composite_score": 0.0,
+    "mean_gen_ms": 5798.3,
+    "type": "val",
+    "step": 0
+  },
+  "final_val": {
+    "val_n": 50,
+    "bbox_n": 32,
+    "bbox_hit": 14,
+    "bbox_hit_pct": 43.75,
+    "non_bbox_n": 18,
+    "non_bbox_exact_pct": 22.22,
+    "strict_grammar_pct": 100.0,
+    "composite_score": 51.77,
+    "mean_gen_ms": 1359.1,
+    "type": "val",
+    "step": 600
+  },
+  "best_step": 400,
+  "best_score": 54.24,
+  "best_lora_dir": "/mnt/titan-secondary2/freefall-cua/checkpoints/stage1_v1/best_lora",
+  "merged_dir": "/mnt/titan-secondary2/freefall-cua/checkpoints/stage1_v1/merged_16bit",
+  "merge_minutes": 0.16
+}

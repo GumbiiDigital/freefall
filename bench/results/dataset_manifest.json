@@ -1,0 +1,20 @@
+{
+  "total": 19654,
+  "train": 19153,
+  "val": 501,
+  "by_source": {
+    "groundcua": 6997,
+    "freefall_synth": 1657,
+    "gui360": 4000,
+    "agentnet": 7000
+  },
+  "before_dedup": 20000,
+  "leak_guard_blocked": 378,
+  "verify_20": {
+    "n_samples": 20,
+    "parse_passed": 20,
+    "bbox_checked": 15,
+    "bbox_passed": 15,
+    "all_ok": true
+  }
+}

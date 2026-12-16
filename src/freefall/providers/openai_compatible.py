@@ -20,7 +20,7 @@ def build_payload(model: str, messages: list[Message], images: Sequence[Frame], 
         if text:
             parts.append({"type": "text", "text": text})
         out[-1]["content"] = parts
-    return {
+    payload: dict = {
         "model": model,
         "messages": out,
         "stream": True,
@@ -28,6 +28,9 @@ def build_payload(model: str, messages: list[Message], images: Sequence[Frame], 
         "temperature": 0.2,
         "stream_options": {"include_usage": True},
     }
+    if "inkling" in model.lower():
+        payload["chat_template_kwargs"] = {"reasoning_effort": "none"}
+    return payload
 
 
 class OpenAICompatibleProvider:
