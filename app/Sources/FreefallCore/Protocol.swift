@@ -497,8 +497,8 @@ public enum Freefall {
     /// The push-to-talk shortcut (hold to talk, let go to send), as shown in
     /// the menu-bar popover, onboarding and Settings. Registered in
     /// FreefallApp/main.swift as Control + Space.
-    public static let talkShortcut = "⌃Space"
-    public static let talkShortcutWords = "hold Control and Space"
+    public static let talkShortcut = "Left ⌘⌥"
+    public static let talkShortcutWords = "hold or tap Start and Left Alt"
     /// Instant commands that need no model or key (src/freefall/instant.py).
     public static let instantExamples = ["scroll down", "next tab", "zoom in", "open Safari", "again"]
 }

@@ -18,7 +18,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     var statusItem: NSStatusItem?
     let popover = NSPopover()
     var windows: [String: NSWindow] = [:]
-    var hotkey: Hotkey?
+    var talkMonitor: ModifierChordMonitor?
     private var indicatorObserver: AnyCancellable?
 
     /// An accessory app shows no menu bar, but AppKit still finds the editing shortcuts
@@ -74,9 +74,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             self.show("disclosure")
         }
 
-        hotkey = Hotkey(keyCode: UInt32(kVK_Space), modifiers: UInt32(controlKey),
-                        down: { [weak self] in self?.state.startListening() },
-                        up: { [weak self] in self?.state.stopListening() })
+        talkMonitor = ModifierChordMonitor(
+            isListening: { [weak self] in self?.state.listening ?? false },
+            start: { [weak self] in self?.state.startListening() },
+            stop: { [weak self] in self?.state.stopListening() },
+            cancel: { [weak self] in self?.state.cancelListening() }
+        )
         if !state.onboarded { show("onboarding") } else { state.connect() }
     }
 
@@ -199,31 +202,60 @@ enum StatusIcon {
     }
 }
 
-/// Global hotkey with press and release (push to talk), via Carbon.
-final class Hotkey {
-    var ref: EventHotKeyRef?
-    var handler: EventHandlerRef?
-    let down: () -> Void
-    let up: () -> Void
+/// Global + local modifier-only chord monitor for Start + Left Alt (Left ⌘⌥).
+/// Supports hybrid hold (push-to-talk) and quick-tap (hands-free toggle), and
+/// cancels cleanly on Esc or when another key is pressed (e.g. ⌘⌥I).
+final class ModifierChordMonitor {
+    private var state = TalkChordState(tapThreshold: 0.35)
+    private var globalMonitor: Any?
+    private var localMonitor: Any?
+    private let isListening: () -> Bool
+    private let onStart: () -> Void
+    private let onStop: () -> Void
+    private let onCancel: () -> Void
 
-    init(keyCode: UInt32, modifiers: UInt32, down: @escaping () -> Void, up: @escaping () -> Void) {
-        self.down = down
-        self.up = up
-        var types = [EventTypeSpec(eventClass: OSType(kEventClassKeyboard), eventKind: UInt32(kEventHotKeyPressed)),
-                     EventTypeSpec(eventClass: OSType(kEventClassKeyboard), eventKind: UInt32(kEventHotKeyReleased))]
-        let me = Unmanaged.passUnretained(self).toOpaque()
-        InstallEventHandler(GetApplicationEventTarget(), { _, event, data in
-            guard let data, let event else { return noErr }
-            let hk = Unmanaged<Hotkey>.fromOpaque(data).takeUnretainedValue()
-            if GetEventKind(event) == UInt32(kEventHotKeyPressed) { hk.down() } else { hk.up() }
-            return noErr
-        }, 2, &types, me, &handler)
-        RegisterEventHotKey(keyCode, modifiers, EventHotKeyID(signature: OSType(0x4646_4C4C), id: 1), GetApplicationEventTarget(), 0, &ref)
+    init(isListening: @escaping () -> Bool, start: @escaping () -> Void, stop: @escaping () -> Void, cancel: @escaping () -> Void) {
+        self.isListening = isListening
+        self.onStart = start
+        self.onStop = stop
+        self.onCancel = cancel
+        globalMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.flagsChanged, .keyDown]) { [weak self] ev in
+            DispatchQueue.main.async { self?.handle(ev) }
+        }
+        localMonitor = NSEvent.addLocalMonitorForEvents(matching: [.flagsChanged, .keyDown]) { [weak self] ev in
+            self?.handle(ev)
+            return ev
+        }
+    }
+
+    private func handle(_ event: NSEvent) {
+        if state.phase == .latched && !isListening() {
+            state.reset()
+        }
+        let action: TalkChordState.Action
+        switch event.type {
+        case .flagsChanged:
+            action = state.flagsChanged(rawFlags: event.modifierFlags.rawValue, now: ProcessInfo.processInfo.systemUptime)
+        case .keyDown:
+            if event.keyCode == UInt16(kVK_Escape) {
+                action = state.escapePressed()
+            } else {
+                action = state.nonModifierKeyPressed()
+            }
+        default:
+            action = .none
+        }
+        switch action {
+        case .start: onStart()
+        case .stop: onStop()
+        case .cancel: onCancel()
+        case .none: break
+        }
     }
 
     deinit {
-        if let ref { UnregisterEventHotKey(ref) }
-        if let handler { RemoveEventHandler(handler) }
+        if let globalMonitor { NSEvent.removeMonitor(globalMonitor) }
+        if let localMonitor { NSEvent.removeMonitor(localMonitor) }
     }
 }
 

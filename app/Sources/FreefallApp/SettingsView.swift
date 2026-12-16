@@ -247,7 +247,9 @@ struct SettingsView: View {
     var shortcuts: some View {
         Form {
             Section(header: FormHeader("Keys")) {
-                LabeledContent("Push to talk") { Keycap(text: Freefall.talkShortcut) }
+                LabeledContent("Talk (hold or tap)") { Keycap(text: Freefall.talkShortcut) }
+                Text("Hold Start + Left Alt (Left ⌘⌥) to push-to-talk, or quick-tap to toggle hands-free. Press Esc to cancel without sending.")
+                    .font(T.callout).foregroundStyle(P.ink2)
                 LabeledContent("Stop everything") { Keycap(text: "Esc Esc") }
                 LabeledContent("Confirm / cancel") { HStack { Keycap(text: "Return"); Keycap(text: "Esc") } }
             }

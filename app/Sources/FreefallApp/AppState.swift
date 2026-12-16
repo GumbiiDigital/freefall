@@ -200,6 +200,7 @@ final class AppState: ObservableObject {
     var session: ClientSession?
     let mic = MicStreamer()
     var audioSeq: UInt32 = 0
+    var pendingAudio = PendingAudioQueue()
     var confirmStarted: [String: Date] = [:]
     /// The brain session task and command ids belong to (set on connect).
     var brainSession: String?
@@ -416,6 +417,7 @@ final class AppState: ObservableObject {
 
     func failPending(_ why: String) {
         pendingText.removeAll()
+        pendingAudio.clear()
         if demo == .running {
             demo = .failed(why)
             forcedMode = nil  // the next session uses the mode the user picked
@@ -447,6 +449,9 @@ final class AppState: ObservableObject {
             let queued = self.pendingText
             self.pendingText.removeAll()
             queued.forEach { self.session?.sendText($0) }
+            let buffered = self.pendingAudio.drain()
+            for chunk in buffered.chunks { s.sendAudio(chunk.pcm, seq: chunk.seq) }
+            if buffered.ended { s.endAudio() }
             if self.live { s.startLive(provider: LiveProviders.forApp(self.liveProvider)) }  // a reconnect keeps Live on
         }
         s.events.disconnected = { [weak self, weak s] why in
@@ -582,24 +587,35 @@ final class AppState: ObservableObject {
         overlay.model.set(state: .idle)
     }
 
-    /// Push to talk: hold ⌃Space. In Live mode the mic is already open.
+    /// Push-to-talk or tap-to-toggle: Start + Left Alt (Left ⌘⌥).
+    /// Buffers audio chunks while the brain session finishes connecting so the
+    /// start of your sentence is never dropped.
     func startListening() {
         session?.stopSpeaking()  // the talk shortcut silences Freefall at once
         guard !listening, !live else { return }
         guard disclosureAccepted else { needsDisclosure = true; showDisclosure(); return }
+        pendingAudio.clear()
         if session == nil || status != .connected { connect() }
         session?.resumeInput()
         mic.onLevel = { [weak self] lv in DispatchQueue.main.async { self?.overlay.model.setMicLevel(lv) } }
         mic.onChunk = { [weak self] c in
-            guard let self else { return }
-            self.audioSeq &+= 1
-            self.session?.sendAudio(c, seq: self.audioSeq)
+            DispatchQueue.main.async {
+                guard let self, self.listening else { return }
+                self.audioSeq &+= 1
+                let seq = self.audioSeq
+                if self.status == .connected, let s = self.session {
+                    s.sendAudio(c, seq: seq)
+                } else {
+                    self.pendingAudio.enqueue(seq: seq, pcm: c)
+                }
+            }
         }
         do {
             try mic.start()
             listening = true
             overlay.model.set(state: .listening)
         } catch {
+            pendingAudio.clear()
             overlay.model.showError("Microphone unavailable")
         }
     }
@@ -608,8 +624,25 @@ final class AppState: ObservableObject {
         guard listening, !live else { return }
         mic.stop()
         listening = false
-        session?.endAudio()
+        if status == .connected, let s = session {
+            let buffered = pendingAudio.drain()
+            for chunk in buffered.chunks { s.sendAudio(chunk.pcm, seq: chunk.seq) }
+            s.endAudio()
+        } else {
+            pendingAudio.markEnded()
+        }
         overlay.model.set(state: .thinking)
+    }
+
+    /// Abort an in-progress recording without sending audio to the brain
+    /// (used when a shortcut key like ⌘⌥I or Esc is pressed).
+    func cancelListening() {
+        guard listening else { return }
+        mic.stop()
+        listening = false
+        pendingAudio.clear()
+        overlay.model.setMicLevel(0)
+        overlay.model.set(state: .idle)
     }
 
     // MARK: - Task bookkeeping
