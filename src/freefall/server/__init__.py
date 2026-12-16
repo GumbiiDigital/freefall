@@ -20,6 +20,7 @@ from pathlib import Path
 from websockets.asyncio.server import serve as listen
 from websockets.exceptions import ConnectionClosed, InvalidMessage, InvalidUpgrade
 
+from ..audio.tts import start_tts_server
 from .dispatch import DryRunOnly
 from .session import Session
 
@@ -180,10 +181,25 @@ def ws_logger() -> logging.Logger:
 async def serve(host, port, cfg):
     hub = Hub(cfg)
     path = socket_path(port)
-    async with listen(hub.websocket, host, port, max_size=8 << 20, origins=[None], logger=ws_logger()):
-        if sys.platform == "win32":
-            control = await _start_windows_control(hub, path)
-        else:
-            control = await asyncio.start_unix_server(hub.control, path)
-        async with control:
-            await asyncio.Future()
+    tts_server = None
+    if host in ("127.0.0.1", "localhost", "::1") and 1 <= port <= 65533:
+        try:
+            tts_server = await start_tts_server("127.0.0.1", port + 2)
+        except OSError as exc:
+            logging.getLogger(__name__).warning("local Kokoro TTS server unavailable on port %d: %s", port + 2, exc)
+            tts_server = None
+    try:
+        async with listen(hub.websocket, host, port, max_size=8 << 20, origins=[None], logger=ws_logger()):
+            if sys.platform == "win32":
+                control = await _start_windows_control(hub, path)
+            else:
+                control = await asyncio.start_unix_server(hub.control, path)
+            async with control:
+                await asyncio.Future()
+    finally:
+        if tts_server is not None:
+            tts_server.close()
+            try:
+                await asyncio.wait_for(tts_server.wait_closed(), timeout=1.0)
+            except asyncio.TimeoutError:
+                pass
