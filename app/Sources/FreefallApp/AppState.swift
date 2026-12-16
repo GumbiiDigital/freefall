@@ -229,11 +229,14 @@ final class AppState: ObservableObject {
         liveProvider = LiveProviders.forApp(d.string(forKey: "liveProvider"))
         autoStartBrain = d.object(forKey: "autoStartBrain") as? Bool ?? true
         voiceOn = d.object(forKey: "voiceOn") as? Bool ?? true
-        voiceEngine = .system  // local-first: always speak on this Mac
-        if d.string(forKey: "voiceEngine") != SpeechSettings.Engine.system.rawValue {
-            d.set(SpeechSettings.Engine.system.rawValue, forKey: "voiceEngine")
+        let savedVoiceEngine = SpeechSettings.Engine(rawValue: d.string(forKey: "voiceEngine") ?? "")
+        // Default to local neural Kokoro-82M; migrate legacy "openai" or unset to .kokoro.
+        let resolvedVoiceEngine: SpeechSettings.Engine = (savedVoiceEngine == .system) ? .system : .kokoro
+        voiceEngine = resolvedVoiceEngine
+        if d.string(forKey: "voiceEngine") != resolvedVoiceEngine.rawValue {
+            d.set(resolvedVoiceEngine.rawValue, forKey: "voiceEngine")
         }
-        voiceName = d.string(forKey: "voiceName") ?? ""
+        voiceName = d.string(forKey: "voiceName") ?? (resolvedVoiceEngine == .kokoro ? "af_heart" : "")
         voiceRate = d.object(forKey: "voiceRate") as? Double ?? 0.5
         pointerTolerance = PointerTolerance(rawValue: d.string(forKey: "pointerTolerance") ?? "") ?? .standard
         tasks = HistoryStore.load()

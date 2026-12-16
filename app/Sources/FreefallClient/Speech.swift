@@ -19,14 +19,14 @@ public protocol SpeechEngine: AnyObject {
 /// What the user picked in Settings > Voice.
 public struct SpeechSettings: Equatable, Sendable {
     public enum Engine: String, CaseIterable, Sendable {
-        case system  // on-device, default
-        case openai  // cloud, optional
+        case kokoro  // local neural Kokoro-82M, default
+        case system  // macOS AVSpeechSynthesizer fallback
+        case openai  // legacy cloud option (unused in local-first mode)
     }
 
     public var enabled = true
     public var engine: Engine = .system
-    /// On-device: an AVSpeechSynthesisVoice identifier (nil = the system
-    /// voice for the user's language). Cloud: an OpenAI voice name.
+    /// On-device: an AVSpeechSynthesisVoice identifier or Kokoro voice id.
     public var voice: String?
     /// 0...1, 0.5 is normal speed.
     public var rate: Double = 0.5
@@ -39,14 +39,32 @@ public struct SpeechSettings: Equatable, Sendable {
     }
 
     public static let cloudVoices = ["alloy", "ash", "coral", "echo", "fable", "nova", "onyx", "sage", "shimmer"]
+    public static let kokoroVoices: [(id: String, name: String)] = [
+        ("af_heart", "Heart (US Female)"),
+        ("af_bella", "Bella (US Female)"),
+        ("af_nova", "Nova (US Female)"),
+        ("af_sky", "Sky (US Female)"),
+        ("am_adam", "Adam (US Male)"),
+        ("am_michael", "Michael (US Male)"),
+        ("bf_emma", "Emma (UK Female)"),
+        ("bm_george", "George (UK Male)"),
+    ]
 }
 
 public enum Speech {
-    /// The engine for these settings, or nil when voice is off. The cloud
-    /// voice needs an OpenAI key; without one the on-device voice speaks.
+    /// Local Kokoro-82M HTTP endpoint hosted by the Freefall brain (`port + 2`).
+    public static let localKokoroEndpoint = URL(string: "http://127.0.0.1:8767/v1/audio/speech")!
+
+    /// The engine for these settings, or nil when voice is off.
     public static func make(_ s: SpeechSettings, openAIKey: () -> String?) -> SpeechEngine? {
         guard s.enabled else { return nil }
         let local = SystemSpeech(voice: s.engine == .system ? s.voice : nil, rate: s.rate)
+        if s.engine == .kokoro {
+            let valid = Set(SpeechSettings.kokoroVoices.map(\.id))
+            let voice = s.voice.flatMap { valid.contains($0) ? $0 : nil } ?? "af_heart"
+            return OpenAISpeech(key: "", voice: voice, rate: s.rate, endpoint: localKokoroEndpoint,
+                                model: "kokoro-82m", fallback: local)
+        }
         if s.engine == .openai, let key = openAIKey()?.trimmingCharacters(in: .whitespacesAndNewlines), !key.isEmpty {
             let voice = s.voice.flatMap { SpeechSettings.cloudVoices.contains($0) ? $0 : nil } ?? "alloy"
             return OpenAISpeech(key: key, voice: voice, rate: s.rate, fallback: local)
@@ -112,6 +130,8 @@ public final class OpenAISpeech: SpeechEngine {
     let key: String
     let voice: String
     let speed: Double
+    let endpoint: URL
+    let modelName: String
     let sink: PCMSink
     let fetch: Fetch
     let fallback: SpeechEngine?
@@ -123,24 +143,28 @@ public final class OpenAISpeech: SpeechEngine {
     private var worker: Task<Void, Never>?
     private var generation = 0
 
-    public init(key: String, voice: String = "alloy", rate: Double = 0.5, sink: PCMSink = VoicePlayer(),
-                fallback: SpeechEngine? = nil, fetch: @escaping Fetch = OpenAISpeech.urlSessionFetch) {
+    public init(key: String, voice: String = "alloy", rate: Double = 0.5,
+                endpoint: URL = OpenAISpeech.endpoint, model: String = OpenAISpeech.model,
+                sink: PCMSink = VoicePlayer(), fallback: SpeechEngine? = nil,
+                fetch: @escaping Fetch = OpenAISpeech.urlSessionFetch) {
         self.key = key
         self.voice = voice
         // 0.5 -> 1x; 0 -> 0.5x; 1 -> 2x (the API takes 0.25...4).
         self.speed = pow(2, (min(1, max(0, rate)) - 0.5) * 2)
+        self.endpoint = endpoint
+        self.modelName = model
         self.sink = sink
         self.fallback = fallback
         self.fetch = fetch
     }
 
     public func request(for text: String) -> URLRequest {
-        var r = URLRequest(url: Self.endpoint)
+        var r = URLRequest(url: endpoint)
         r.httpMethod = "POST"
-        r.timeoutInterval = 20
-        r.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization")
+        r.timeoutInterval = 30
+        if !key.isEmpty { r.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization") }
         r.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        let body: [String: Any] = ["model": Self.model, "input": text, "voice": voice, "response_format": "pcm",
+        let body: [String: Any] = ["model": modelName, "input": text, "voice": voice, "response_format": "pcm",
                                    "speed": (speed * 100).rounded() / 100]
         r.httpBody = try? JSONSerialization.data(withJSONObject: body, options: [.sortedKeys])
         return r

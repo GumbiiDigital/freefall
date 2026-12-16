@@ -59,8 +59,8 @@ if [ ! -x "$VENV/bin/python" ] || ! "$VENV/bin/python" -c 'import sys; sys.exit(
   fi
 fi
 echo "    $("$VENV/bin/python" --version) at $VENV"
-EXTRAS=""
-[ "$(uname -m)" = arm64 ] && EXTRAS="[parakeet]"
+EXTRAS="[kokoro]"
+[ "$(uname -m)" = arm64 ] && EXTRAS="[parakeet,kokoro]"
 if [ -n "$UV" ]; then
   "$UV" pip install --quiet --python "$VENV/bin/python" -e "${ROOT}${EXTRAS}"
 else

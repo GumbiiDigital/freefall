@@ -23,6 +23,8 @@ struct SettingsView: View {
     @ObservedObject var state: AppState
     @State var pane: Pane? = .general
     @StateObject var mic = MicrophonePermission()
+    @State var screenOK = CGPreflightScreenCaptureAccess()
+    @State var axOK = AXIsProcessTrusted()
 
     var body: some View {
         NavigationSplitView {
@@ -209,10 +211,10 @@ struct SettingsView: View {
                 Text("Off: the buddy, pills and popover are hidden from screen capture.").font(T.callout).foregroundStyle(P.ink2)
             }
             Section(header: FormHeader("Permissions")) {
-                permissionRow("Screen Recording", CGPreflightScreenCaptureAccess()) {
+                permissionRow("Screen Recording", screenOK) {
                     PermissionsModel.open("Privacy_ScreenCapture")
                 }
-                permissionRow("Accessibility", AXIsProcessTrusted()) {
+                permissionRow("Accessibility", axOK) {
                     PermissionsModel.open("Privacy_Accessibility")
                 }
                 permissionRow("Microphone", mic.status == .authorized,
@@ -220,8 +222,14 @@ struct SettingsView: View {
                     Task { await mic.resolve { PermissionsModel.open("Privacy_Microphone") } }
                 }
                 .disabled(mic.requesting)
-                .onAppear { mic.refresh() }
+                .onAppear {
+                    screenOK = CGPreflightScreenCaptureAccess()
+                    axOK = AXIsProcessTrusted()
+                    mic.refresh()
+                }
                 .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+                    screenOK = CGPreflightScreenCaptureAccess()
+                    axOK = AXIsProcessTrusted()
                     mic.refresh()
                 }
             }
@@ -265,9 +273,21 @@ struct SettingsView: View {
             }
             Section(header: FormHeader("Spoken replies")) {
                 Toggle("Speak replies", isOn: $state.voiceOn)
+                Picker("Voice engine", selection: $state.voiceEngine) {
+                    Text("Kokoro-82M (local neural)").tag(SpeechSettings.Engine.kokoro)
+                    Text("macOS system").tag(SpeechSettings.Engine.system)
+                }
+                .disabled(!state.voiceOn)
+                .onChange(of: state.voiceEngine) { _, engine in
+                    state.voiceName = engine == .kokoro ? "af_heart" : ""
+                }
                 Picker("Voice", selection: $state.voiceName) {
-                    Text("Default").tag("")
-                    ForEach(SystemSpeech.voices, id: \.id) { v in Text(v.name).tag(v.id) }
+                    if state.voiceEngine == .kokoro {
+                        ForEach(SpeechSettings.kokoroVoices, id: \.id) { v in Text(v.name).tag(v.id) }
+                    } else {
+                        Text("Default").tag("")
+                        ForEach(SystemSpeech.voices, id: \.id) { v in Text(v.name).tag(v.id) }
+                    }
                 }
                 .disabled(!state.voiceOn)
                 HStack {
@@ -278,7 +298,9 @@ struct SettingsView: View {
                     Text("Fast").font(T.caption).foregroundStyle(P.ink3)
                 }
                 .disabled(!state.voiceOn)
-                Text("Spoken on this Mac: no key, nothing leaves your computer. The talk keys or Esc stop it at once.")
+                Text(state.voiceEngine == .kokoro
+                     ? "Local Kokoro-82M neural voice (24 kHz, runs on this Mac with no API key; falls back to macOS system speech if unavailable)."
+                     : "Spoken on this Mac via AVSpeechSynthesizer: no key, nothing leaves your computer.")
                     .font(T.callout).foregroundStyle(P.ink2)
             }
         }
