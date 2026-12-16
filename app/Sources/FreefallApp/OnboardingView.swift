@@ -127,9 +127,9 @@ struct OnboardingView: View {
             tryIt
         } else if page == .sayHi {
             HStack(spacing: 8) {
-                keycap("control", "⌃", lit: state.listening)
+                keycap("command", "⌘", lit: state.listening)
                 Text("+").font(T.body).foregroundStyle(P.ink3)
-                keycap(nil, "space", lit: state.listening, wide: true)
+                keycap("option", "⌥", lit: state.listening)
                 VStack(alignment: .leading, spacing: 2) {
                     Text("Your talk shortcut").font(T.label).foregroundStyle(P.ink)
                     Text("Works in any app. Also shown in the menu bar menu and Settings > Shortcuts.")
