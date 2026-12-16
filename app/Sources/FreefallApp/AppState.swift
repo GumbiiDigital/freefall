@@ -236,7 +236,13 @@ final class AppState: ObservableObject {
         if d.string(forKey: "voiceEngine") != resolvedVoiceEngine.rawValue {
             d.set(resolvedVoiceEngine.rawValue, forKey: "voiceEngine")
         }
-        voiceName = d.string(forKey: "voiceName") ?? (resolvedVoiceEngine == .kokoro ? "af_heart" : "")
+        let rawVoiceName = d.string(forKey: "voiceName") ?? ""
+        if resolvedVoiceEngine == .kokoro {
+            let validKokoro = Set(SpeechSettings.kokoroVoices.map(\.id))
+            voiceName = validKokoro.contains(rawVoiceName) ? rawVoiceName : "af_heart"
+        } else {
+            voiceName = rawVoiceName
+        }
         voiceRate = d.object(forKey: "voiceRate") as? Double ?? 0.5
         pointerTolerance = PointerTolerance(rawValue: d.string(forKey: "pointerTolerance") ?? "") ?? .standard
         tasks = HistoryStore.load()

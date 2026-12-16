@@ -182,10 +182,11 @@ async def serve(host, port, cfg):
     hub = Hub(cfg)
     path = socket_path(port)
     tts_server = None
-    if host in ("127.0.0.1", "localhost", "::1"):
+    if host in ("127.0.0.1", "localhost", "::1") and 1 <= port <= 65533:
         try:
             tts_server = await start_tts_server("127.0.0.1", port + 2)
-        except OSError:
+        except OSError as exc:
+            logging.getLogger(__name__).warning("local Kokoro TTS server unavailable on port %d: %s", port + 2, exc)
             tts_server = None
     try:
         async with listen(hub.websocket, host, port, max_size=8 << 20, origins=[None], logger=ws_logger()):
@@ -198,4 +199,7 @@ async def serve(host, port, cfg):
     finally:
         if tts_server is not None:
             tts_server.close()
-            await tts_server.wait_closed()
+            try:
+                await asyncio.wait_for(tts_server.wait_closed(), timeout=1.0)
+            except asyncio.TimeoutError:
+                pass

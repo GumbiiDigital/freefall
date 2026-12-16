@@ -63,7 +63,7 @@ public enum Speech {
             let valid = Set(SpeechSettings.kokoroVoices.map(\.id))
             let voice = s.voice.flatMap { valid.contains($0) ? $0 : nil } ?? "af_heart"
             return OpenAISpeech(key: "", voice: voice, rate: s.rate, endpoint: localKokoroEndpoint,
-                                model: "kokoro-82m", fallback: local)
+                                model: "kokoro-82m", name: "kokoro", fallback: local)
         }
         if s.engine == .openai, let key = openAIKey()?.trimmingCharacters(in: .whitespacesAndNewlines), !key.isEmpty {
             let voice = s.voice.flatMap { SpeechSettings.cloudVoices.contains($0) ? $0 : nil } ?? "alloy"
@@ -118,7 +118,7 @@ public protocol PCMSink: AnyObject {
 extension VoicePlayer: PCMSink {}
 
 public final class OpenAISpeech: SpeechEngine {
-    public let name = "openai"
+    public let name: String
     public static let endpoint = URL(string: "https://api.openai.com/v1/audio/speech")!
     public static let model = "gpt-4o-mini-tts"
     /// 100 ms of PCM16 at 24 kHz: the first chunk played, and each after it.
@@ -145,6 +145,7 @@ public final class OpenAISpeech: SpeechEngine {
 
     public init(key: String, voice: String = "alloy", rate: Double = 0.5,
                 endpoint: URL = OpenAISpeech.endpoint, model: String = OpenAISpeech.model,
+                name: String = "openai",
                 sink: PCMSink = VoicePlayer(), fallback: SpeechEngine? = nil,
                 fetch: @escaping Fetch = OpenAISpeech.urlSessionFetch) {
         self.key = key
@@ -153,6 +154,7 @@ public final class OpenAISpeech: SpeechEngine {
         self.speed = pow(2, (min(1, max(0, rate)) - 0.5) * 2)
         self.endpoint = endpoint
         self.modelName = model
+        self.name = name
         self.sink = sink
         self.fallback = fallback
         self.fetch = fetch
@@ -187,9 +189,25 @@ public final class OpenAISpeech: SpeechEngine {
         queue.removeAll()
         worker?.cancel()
         worker = nil
-        lock.unlock()
         sink.flush()
         fallback?.stop()
+        lock.unlock()
+    }
+
+    private func playIfCurrent(_ gen: Int, _ pcm: Data) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        guard gen == generation && !Task.isCancelled else { return false }
+        sink.play(pcm)
+        return true
+    }
+
+    private func fallbackIfCurrent(_ gen: Int, _ text: String) {
+        lock.lock()
+        defer { lock.unlock() }
+        guard gen == generation && !Task.isCancelled else { return }
+        sink.flush()
+        fallback?.speak(text)
     }
 
     func next(_ gen: Int) -> String? {
@@ -219,18 +237,21 @@ public final class OpenAISpeech: SpeechEngine {
                     guard current(gen) else { return }
                     pending.append(bytes)
                     while pending.count >= Self.chunkBytes {
-                        sink.play(pending.prefix(Self.chunkBytes))
+                        guard playIfCurrent(gen, pending.prefix(Self.chunkBytes)) else { return }
                         pending.removeFirst(Self.chunkBytes)
                         played = true
                     }
                 }
-                guard current(gen) else { return }
                 let even = pending.count - pending.count % 2
-                if even > 0 { sink.play(pending.prefix(even)); played = true }
+                if even > 0 {
+                    guard playIfCurrent(gen, pending.prefix(even)) else { return }
+                    played = true
+                }
             } catch {
                 guard current(gen) else { return }
-                onError?("cloud voice failed: \(Self.describe(error)); using the on-device voice")
-                if !played { fallback?.speak(text) }
+                let label = name == "kokoro" ? "Kokoro voice" : "cloud voice"
+                onError?("\(label) failed: \(Self.describe(error)); using the on-device voice")
+                if !played { fallbackIfCurrent(gen, text) }
             }
         }
     }
