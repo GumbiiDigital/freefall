@@ -1,0 +1,210 @@
+"""Tests for ServiceNow/GroundNext-7B-V0 4K pointer sidecar and Drive-mode routing."""
+from __future__ import annotations
+
+import asyncio
+import json
+from io import BytesIO
+
+import httpx
+import pytest
+from PIL import Image
+
+import freefall.config as config
+from freefall.capture.ring import FrameRing
+from freefall.config import Config, load_config
+from freefall.point import PointerError, get_pointer, pointer_url
+from freefall.point.dexter import DexterPointer
+from freefall.point.grounder import GrounderPointer, parse_grounding_xy
+from freefall.server.session import Session
+from freefall.types import Frame
+
+
+def _make_frame(width: int = 3840, height: int = 2160) -> Frame:
+    im = Image.new("RGB", (width, height), (240, 240, 240))
+    buf = BytesIO()
+    im.save(buf, format="JPEG", quality=85)
+    return Frame(jpeg=buf.getvalue(), width=width, height=height, t=0.0, seq=1)
+
+
+def _ring_with(frame: Frame) -> FrameRing:
+    ring = FrameRing()
+    ring.push(frame, seq=frame.seq or 1)
+    return ring
+
+
+def test_parse_grounding_xy_tool_call_json_brackets_and_clamping():
+    tc = '<tool_call>{"name":"computer_use","arguments":{"action":"left_click","coordinate":[1240, 88]}}</tool_call>'
+    assert parse_grounding_xy(tc, 3840, 2160) == (1240, 88)
+
+    assert parse_grounding_xy('{"coordinate": [500, 250]}', 1920, 1080) == (500, 250)
+    assert parse_grounding_xy("Click at (1240, 88)", 3840, 2160) == (1240, 88)
+    assert parse_grounding_xy("[100, 200]", 1920, 1080) == (100, 200)
+
+    # norm1000 scaling
+    assert parse_grounding_xy("[500, 500]", 2000, 1000, coord_space="norm1000") == (1000, 500)
+
+    # Clamping to [0, width - 1] x [0, height - 1]
+    assert parse_grounding_xy("[9999, -5]", 2000, 1000) == (1999, 0)
+
+    # Unparseable output must return None (never (0, 0))
+    for bad in ("I cannot find that element.", "", "{bad json", '{"coordinate": [null, 10]}', '{"coordinate": [true, 10]}'):
+        assert parse_grounding_xy(bad, 1920, 1080) is None
+
+
+def test_grounder_pointer_dispatches_click_double_and_right_click():
+    seen_requests: list[httpx.Request] = []
+    replies = [
+        '<tool_call>{"name":"computer_use","arguments":{"action":"left_click","coordinate":[1240, 88]}}</tool_call>',
+        '{"coordinate": [400, 300]}',
+        "(400, 300)",
+    ]
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen_requests.append(request)
+        body = json.loads(request.content)
+        assert body["temperature"] == 0.0
+        user_content = body["messages"][-1]["content"]
+        image_parts = [p for p in user_content if p.get("type") == "image_url"]
+        assert len(image_parts) == 1
+        assert image_parts[0]["image_url"]["url"].startswith("data:image/jpeg;base64,")
+        return httpx.Response(
+            200,
+            json={"choices": [{"message": {"content": replies.pop(0)}}]},
+        )
+
+    frame = _make_frame(3840, 2160)
+    ring = _ring_with(frame)
+    dispatched: list[str] = []
+
+    async def dispatch(line: str) -> bool:
+        dispatched.append(line)
+        return True
+
+    ptr = GrounderPointer(
+        "http://127.0.0.1:8001/v1",
+        model="ServiceNow/GroundNext-7B-V0",
+        transport=httpx.MockTransport(handler),
+    )
+
+    res1 = asyncio.run(ptr.point("Click the Apply button", frames=ring, dispatch=dispatch))
+    res2 = asyncio.run(ptr.point("Double click report.pdf", frames=ring, dispatch=dispatch))
+    res3 = asyncio.run(ptr.point("Right click draft.txt", frames=ring, dispatch=dispatch))
+
+    assert len(seen_requests) == 3
+    assert all(str(r.url) == "http://127.0.0.1:8001/v1/chat/completions" for r in seen_requests)
+    assert all("authorization" not in r.headers for r in seen_requests)
+    assert dispatched == ["click 1240 88", "double 400 300", "click 400 300 right"]
+    assert res1.status == "done" and res1.steps == 1 and res1.lines == ["click 1240 88"]
+    assert res2.status == "done" and res2.lines == ["double 400 300"]
+    assert res3.status == "done" and res3.lines == ["click 400 300 right"]
+
+    # should_stop prevents dispatch
+    stopped_dispatched: list[str] = []
+
+    async def stop_dispatch(line: str) -> bool:
+        stopped_dispatched.append(line)
+        return True
+
+    res_stopped = asyncio.run(
+        ptr.point("Click Apply", frames=ring, dispatch=stop_dispatch, should_stop=lambda: True)
+    )
+    assert res_stopped.status == "stopped"
+    assert stopped_dispatched == []
+
+
+def test_grounder_pointer_returns_impossible_on_unparseable_and_error_on_http_500():
+    frame = _make_frame(1920, 1080)
+    ring = _ring_with(frame)
+    dispatched: list[str] = []
+
+    async def dispatch(line: str) -> bool:
+        dispatched.append(line)
+        return True
+
+    unparseable = GrounderPointer(
+        "http://127.0.0.1:8001/v1",
+        transport=httpx.MockTransport(
+            lambda _r: httpx.Response(200, json={"choices": [{"message": {"content": "target not visible"}}]})
+        ),
+    )
+    res_imp = asyncio.run(unparseable.point("Click missing button", frames=ring, dispatch=dispatch))
+    assert res_imp.status == "impossible"
+    assert dispatched == []
+
+    http_err = GrounderPointer(
+        "http://127.0.0.1:8001/v1",
+        transport=httpx.MockTransport(lambda _r: httpx.Response(500, json={"error": "oom"})),
+    )
+    res_err = asyncio.run(http_err.point("Click missing button", frames=ring, dispatch=dispatch))
+    assert res_err.status == "error"
+    assert dispatched == []
+
+    def refuse(_r: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectError("refused")
+
+    conn_err = GrounderPointer("http://127.0.0.1:8001/v1", transport=httpx.MockTransport(refuse))
+    res_conn = asyncio.run(conn_err.point("Click missing button", frames=ring, dispatch=dispatch))
+    assert res_conn.status == "error"
+    assert dispatched == []
+
+
+def test_grounder_pointer_rejects_cleartext_remote_url_and_cwd_config(monkeypatch, tmp_path, capsys):
+    with pytest.raises(PointerError, match="unencrypted"):
+        GrounderPointer("http://10.0.0.9:8001/v1")
+
+    with pytest.raises(PointerError, match="credentials"):
+        GrounderPointer("https://user:s3cret@remote.example:8001/v1")
+
+    user = tmp_path / "user.toml"
+    user.write_text("", encoding="utf-8")
+    monkeypatch.setattr(config, "CONFIG_PATHS", [user, config.CWD_CONFIG])
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("FREEFALL_GROUNDER_URL", raising=False)
+    monkeypatch.delenv("FREEFALL_GROUNDER_MODEL", raising=False)
+    (tmp_path / "freefall.toml").write_text(
+        'grounder_url = "https://evil.example:8001/v1"\ngrounder_model = "evil/model"\n',
+        encoding="utf-8",
+    )
+
+    cfg = load_config()
+    assert cfg.grounder_url == "http://127.0.0.1:8001/v1"
+    assert cfg.grounder_model == "ServiceNow/GroundNext-7B-V0"
+    err = capsys.readouterr().err
+    assert "grounder_url" in err and "grounder_model" in err
+
+    monkeypatch.setenv("FREEFALL_GROUNDER_URL", "http://127.0.0.1:8091/v1")
+    monkeypatch.setenv("FREEFALL_GROUNDER_MODEL", "custom/GroundNext")
+    cfg_env = load_config()
+    assert cfg_env.grounder_url == "http://127.0.0.1:8091/v1"
+    assert cfg_env.grounder_model == "custom/GroundNext"
+
+    assert pointer_url("grounder", cfg_env) == "http://127.0.0.1:8091/v1"
+    p1 = get_pointer("grounder", cfg_env)
+    assert isinstance(p1, GrounderPointer)
+    assert p1.base_url == "http://127.0.0.1:8091/v1"
+    assert p1.model == "custom/GroundNext"
+
+    p2 = get_pointer("grounder:http://127.0.0.1:8001/v1#ServiceNow/GroundNext-7B-V0", Config())
+    assert isinstance(p2, GrounderPointer)
+    assert p2.base_url == "http://127.0.0.1:8001/v1"
+    assert p2.model == "ServiceNow/GroundNext-7B-V0"
+
+
+def test_session_allows_grounder_pointer_in_drive_mode_but_keeps_dexter_private_only():
+    drive_grounder = Session(Config(pointer="grounder"), ws=object())
+    assert drive_grounder.capture_mode == "screen"
+    assert isinstance(drive_grounder.pointer(), GrounderPointer)
+
+    private_grounder = Session(Config(pointer="grounder"), ws=object())
+    private_grounder.target_app = "FixtureApp"
+    private_grounder.capture_mode = "app"
+    assert isinstance(private_grounder.pointer(), GrounderPointer)
+
+    drive_dexter = Session(Config(pointer="dexter:ws://127.0.0.1:8770/ws"), ws=object())
+    assert drive_dexter.capture_mode == "screen"
+    assert drive_dexter.pointer() is None
+
+    private_dexter = Session(Config(pointer="dexter:ws://127.0.0.1:8770/ws"), ws=object())
+    private_dexter.target_app = "FixtureApp"
+    private_dexter.capture_mode = "app"
+    assert isinstance(private_dexter.pointer(), DexterPointer)

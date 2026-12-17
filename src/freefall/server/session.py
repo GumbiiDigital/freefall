@@ -384,13 +384,24 @@ class Session:
         return bool(self.target_app) and self.capture_mode == "app" and not self.local
 
     def pointer(self):
-        """The pointer lane, only for a remote client capturing one target app
-        (Private mode). Screen capture and local sessions never get one.
+        """The pointer lane.
+
+        `grounder` runs on loopback in both Drive (`screen`) and Private (`app`)
+        modes; `dexter` remains restricted to a remote client capturing one
+        target app (`private_capture`).
         """
-        if not self.cfg.pointer or not self.private_capture:
+        if not self.cfg.pointer or self.cfg.pointer.strip().lower() in ("off", "none"):
             return None
+        from ..config import split_spec
         from ..point import get_pointer
 
+        vendor, _ = split_spec(self.cfg.pointer)
+        if vendor == "grounder":
+            if self.capture_mode not in ("screen", "app"):
+                return None
+            return get_pointer(self.cfg.pointer, self.cfg)
+        if not self.private_capture:
+            return None
         return get_pointer(self.cfg.pointer, self.cfg)
 
     def brain(self, provider=None, decider=None, planning=False, model=None):
