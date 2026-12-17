@@ -2,8 +2,12 @@
 from __future__ import annotations
 
 import asyncio
+import importlib.util
 import json
+import re
+import subprocess
 from io import BytesIO
+from pathlib import Path
 
 import httpx
 import pytest
@@ -208,3 +212,102 @@ def test_session_allows_grounder_pointer_in_drive_mode_but_keeps_dexter_private_
     private_dexter.target_app = "FixtureApp"
     private_dexter.capture_mode = "app"
     assert isinstance(private_dexter.pointer(), DexterPointer)
+
+
+def test_start_titan_sidecars_dry_run_uses_fleet_lease_titan_only():
+    repo_root = Path(__file__).resolve().parents[1]
+    script = repo_root / "scripts" / "start_titan_sidecars.sh"
+    proc = subprocess.run(
+        ["bash", str(script), "--dry-run"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+    out = proc.stdout
+    assert "fleet-lease" in out
+    assert "--box titan" in out
+    assert "inkling-2-mini-freefall-s2" in out
+    assert "ServiceNow/GroundNext-7B-V0" in out
+    assert "bigai/GS1-4B" in out
+    for port in ("8000", "8001", "8002", "11434"):
+        assert port in out
+    assert not re.search(r"\bspark\d*\b", out, re.I)
+    assert "forge" not in out.lower()
+    assert "8790" not in out
+
+
+def test_eval_cua_grounder_case_scores_native_res_without_downscaling(tmp_path):
+    repo_root = Path(__file__).resolve().parents[1]
+    spec = importlib.util.spec_from_file_location("eval_cua_mod", repo_root / "bench" / "eval_cua.py")
+    assert spec and spec.loader
+    eval_cua = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(eval_cua)
+
+    img_path = tmp_path / "screen_4k.png"
+    Image.new("RGB", (2560, 1440), (245, 245, 245)).save(img_path)
+
+    seen_sizes: list[tuple[int, int]] = []
+
+    def ok_handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        img_url = body["messages"][-1]["content"][0]["image_url"]["url"]
+        _, b64 = img_url.split(",", 1)
+        import base64
+
+        with Image.open(BytesIO(base64.b64decode(b64))) as sent_im:
+            seen_sizes.append(sent_im.size)
+        return httpx.Response(
+            200,
+            json={
+                "choices": [
+                    {
+                        "message": {
+                            "content": '<tool_call>{"name":"computer_use","arguments":{"action":"left_click","coordinate":[1280, 720]}}</tool_call>'
+                        }
+                    }
+                ]
+            },
+        )
+
+    item = {
+        "id": "sspro_test_1",
+        "benchmark": "screenspot_pro",
+        "platform": "macos",
+        "ui_type": "icon",
+        "image_path": str(img_path),
+        "instruction": "Click the center icon",
+        "bbox_xyxy_px": [1260.0, 700.0, 1300.0, 740.0],
+    }
+
+    with httpx.Client(transport=httpx.MockTransport(ok_handler)) as client:
+        res = eval_cua.eval_grounder_case(
+            client,
+            item,
+            grounder_url="http://127.0.0.1:8001/v1",
+            grounder_model="ServiceNow/GroundNext-7B-V0",
+            grounder_space="pixels",
+        )
+
+    assert seen_sizes == [(2560, 1440)]
+    assert res["hit"] is True
+    assert res["pred_n1000"] == [500.0, 500.0]
+    assert res["l2_n1000"] == 0.0
+    assert res["strict_grammar"] is True
+
+    with httpx.Client(
+        transport=httpx.MockTransport(
+            lambda _r: httpx.Response(200, json={"choices": [{"message": {"content": "not found"}}]})
+        )
+    ) as bad_client:
+        bad_res = eval_cua.eval_grounder_case(
+            bad_client,
+            item,
+            grounder_url="http://127.0.0.1:8001/v1",
+            grounder_model="ServiceNow/GroundNext-7B-V0",
+            grounder_space="pixels",
+        )
+
+    assert bad_res["hit"] is False
+    assert bad_res["pred_n1000"] is None
+    assert bad_res["strict_grammar"] is False

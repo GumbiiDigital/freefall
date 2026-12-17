@@ -48,6 +48,7 @@ if str(REPO_ROOT / "src") not in sys.path:
 
 from freefall.brain.prompt import build_context, system_prompt
 from freefall.commands import NORM1000, PIXELS, Command, LineParser, Rejected
+from freefall.point.grounder import build_grounding_messages, parse_grounding_xy
 from freefall.types import Frame
 
 DEFAULT_CACHE_DIR = REPO_ROOT / ".eval_cache"
@@ -1024,6 +1025,93 @@ def eval_grounding_case(
     }
 
 
+def eval_grounder_case(
+    client: httpx.Client,
+    item: dict[str, Any],
+    *,
+    grounder_url: str,
+    grounder_model: str = "ServiceNow/GroundNext-7B-V0",
+    grounder_space: str = PIXELS,
+    api_key: str | None = None,
+) -> dict[str, Any]:
+    """Evaluate a native-resolution GroundNext pointer sidecar on a grounding item."""
+    with Image.open(item["image_path"]) as im:
+        frame, orig_w, orig_h = encode_frame(im, max_edge=max(im.size), quality=90)
+
+    payload = {
+        "model": grounder_model,
+        "messages": build_grounding_messages(item["instruction"], frame, coord_space=grounder_space),
+        "temperature": 0.0,
+        "max_tokens": 128,
+    }
+    headers = {"content-type": "application/json"}
+    if api_key:
+        headers["authorization"] = f"Bearer {api_key}"
+
+    url = f"{grounder_url.rstrip('/')}/chat/completions"
+    t0 = time.perf_counter()
+    raw_text = ""
+    error: str | None = None
+    try:
+        resp = client.post(url, headers=headers, json=payload, timeout=120.0)
+        if resp.status_code != 200:
+            error = f"HTTP {resp.status_code}: {resp.text[:400]}"
+        else:
+            data = resp.json()
+            choices = data.get("choices") or []
+            if choices:
+                msg = choices[0].get("message") or {}
+                content = msg.get("content")
+                if isinstance(content, str):
+                    raw_text = content
+                elif isinstance(content, list):
+                    raw_text = "\n".join(
+                        p.get("text", "") for p in content if isinstance(p, dict) and isinstance(p.get("text"), str)
+                    )
+    except Exception as exc:
+        error = f"{type(exc).__name__}: {exc}"[:300]
+
+    latency_ms = round((time.perf_counter() - t0) * 1000, 1)
+    xy = None if error else parse_grounding_xy(raw_text, frame.width, frame.height, coord_space=grounder_space)
+
+    x1, y1, x2, y2 = item["bbox_xyxy_px"]
+    gt_n1000 = [x1 * 1000.0 / orig_w, y1 * 1000.0 / orig_h, x2 * 1000.0 / orig_w, y2 * 1000.0 / orig_h]
+    sx = frame.width / orig_w
+    sy = frame.height / orig_h
+    gt_frame = [x1 * sx, y1 * sy, x2 * sx, y2 * sy]
+
+    hit = False
+    pred_n1000: list[float] | None = None
+    l2_n1000: float | None = None
+    if xy is not None:
+        px, py = float(xy[0]), float(xy[1])
+        pred_n1000 = [round(px * 1000.0 / frame.width, 1), round(py * 1000.0 / frame.height, 1)]
+        hit = (gt_frame[0] <= px <= gt_frame[2]) and (gt_frame[1] <= py <= gt_frame[3])
+        cx = (gt_n1000[0] + gt_n1000[2]) / 2.0
+        cy = (gt_n1000[1] + gt_n1000[3]) / 2.0
+        l2_n1000 = round(math.hypot(pred_n1000[0] - cx, pred_n1000[1] - cy), 1)
+
+    return {
+        "id": item["id"],
+        "benchmark": item["benchmark"],
+        "platform": item.get("platform"),
+        "ui_type": item.get("ui_type"),
+        "instruction": item["instruction"],
+        "gt_n1000": [round(v, 1) for v in gt_n1000],
+        "pred_n1000": pred_n1000,
+        "hit": hit,
+        "l2_n1000": l2_n1000,
+        "strict_grammar": xy is not None,
+        "has_tool_junk": False,
+        "redundant_wait_inspect": False,
+        "has_prose": False,
+        "raw": raw_text[:300],
+        "latency_ms": latency_ms,
+        "ttft_ms": None,
+        "error": error,
+    }
+
+
 def _is_complete_sentence(text: str) -> bool:
     """True when spoken text ends cleanly (no mid-sentence truncation like '... and a')."""
     s = text.strip()
@@ -1326,9 +1414,12 @@ def summarize(grounding: list[dict[str, Any]], freefall: list[dict[str, Any]], m
 def main() -> int:
     ap = argparse.ArgumentParser(description="Freefall deterministic offline CUA eval harness")
     ap.add_argument("--base-url", default="http://127.0.0.1:8000/v1")
-    ap.add_argument("--model", required=True)
+    ap.add_argument("--model", default="")
     ap.add_argument("--api-key", default=os.environ.get("OPENAI_API_KEY", ""))
     ap.add_argument("--space", choices=[NORM1000, PIXELS], default=NORM1000)
+    ap.add_argument("--grounder-url", default="", help="Optional GroundNext pointer sidecar /v1 URL for native-res grounding eval")
+    ap.add_argument("--grounder-model", default="ServiceNow/GroundNext-7B-V0")
+    ap.add_argument("--grounder-space", choices=[PIXELS, NORM1000], default=PIXELS)
     ap.add_argument("--reasoning-effort", default="none", help="Sent via chat_template_kwargs for Inkling models ('none' disables thinking)")
     ap.add_argument("--suite", choices=["all", "grounding", "freefall"], default="all")
     ap.add_argument("--ssv2-limit", type=int, default=150, help="Stratified ScreenSpot-v2 desktop samples (0=all 334)")
@@ -1338,6 +1429,8 @@ def main() -> int:
     ap.add_argument("--out", type=Path, required=True)
     ap.add_argument("--prepare-only", action="store_true", help="Download eval cache and export leak-prevention hashes only")
     args = ap.parse_args()
+    if not args.prepare_only and not args.model and not (args.suite == "grounding" and args.grounder_url):
+        ap.error("--model is required unless evaluating grounding with --grounder-url")
 
     grounding_items: list[dict[str, Any]] = []
     if args.suite in {"all", "grounding"} or args.prepare_only:
@@ -1376,10 +1469,20 @@ def main() -> int:
             )
 
         for idx, item in enumerate(grounding_items, 1):
-            res = eval_grounding_case(
-                client, item, base_url=args.base_url, model=args.model,
-                space=args.space, reasoning_effort=reasoning, api_key=args.api_key or None,
-            )
+            if args.grounder_url:
+                res = eval_grounder_case(
+                    client,
+                    item,
+                    grounder_url=args.grounder_url,
+                    grounder_model=args.grounder_model,
+                    grounder_space=args.grounder_space,
+                    api_key=args.api_key or None,
+                )
+            else:
+                res = eval_grounding_case(
+                    client, item, base_url=args.base_url, model=args.model,
+                    space=args.space, reasoning_effort=reasoning, api_key=args.api_key or None,
+                )
             grounding_results.append(res)
             if idx % 25 == 0 or idx == len(grounding_items):
                 hits = sum(1 for r in grounding_results if r["hit"])
@@ -1409,9 +1512,12 @@ def main() -> int:
         grounding_results,
         freefall_results,
         meta={
-            "model": args.model,
+            "model": args.model or args.grounder_model,
             "base_url": args.base_url,
             "space": args.space,
+            "grounder_url": args.grounder_url or None,
+            "grounder_model": args.grounder_model if args.grounder_url else None,
+            "grounder_space": args.grounder_space if args.grounder_url else None,
             "reasoning_effort": reasoning,
             "seed": args.seed,
             "timestamp": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
