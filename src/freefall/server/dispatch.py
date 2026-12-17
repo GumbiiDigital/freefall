@@ -184,10 +184,12 @@ class SessionBrain(Brain):
         return name if isinstance(name, str) else None
 
     async def _dispatch(self, cmd, timing, frame, assessment=None):
-        if cmd.verb == "point" or self.refuses(cmd):
+        if cmd.verb == "point" or self.refuses(cmd) or self._will_block_repeat_click(cmd, frame):
             # Not sent to the client: the pointer lane returns lines, and each
             # one comes back through this method (cmd id, gate, client ack).
-            # Guide mode refuses acting lines before they get a command id.
+            # Guide mode refuses acting lines and repeat-click guard blocks
+            # repeated unchanged-screen clicks before they get a command id
+            # (giving the model a recovery turn rather than tripping killswitch).
             return await Brain._dispatch(self, cmd, timing, frame, assessment)
         s = self.executor.s
         if self.interrupted.is_set() or self.killswitch.stopped:

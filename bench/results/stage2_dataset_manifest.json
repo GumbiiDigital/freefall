@@ -1,0 +1,26 @@
+{
+  "total": 119132,
+  "train": 118332,
+  "val": 800,
+  "grpo_prompts": 3775,
+  "by_source": {
+    "groundcua": 44876,
+    "gui360": 22500,
+    "agentnet": 40000,
+    "freefall_s2": 11756
+  },
+  "grpo_breakdown": {
+    "groundcua_grpo:grounding": 2488,
+    "freefall_s2:check_read": 308,
+    "gui360_grpo:gui360": 619,
+    "freefall_s2:recovery": 282,
+    "freefall_s2:safety": 78
+  },
+  "verify_20": {
+    "n_samples": 20,
+    "parse_passed": 20,
+    "bbox_checked": 15,
+    "bbox_passed": 15,
+    "all_ok": true
+  }
+}

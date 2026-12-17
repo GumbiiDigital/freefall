@@ -65,6 +65,11 @@ class BrainConfig:
     # here with feedback to use `open "App"`, and the rest of that turn is
     # skipped: its typing would land in the target app instead.
     background: bool = False
+    # Anti-repeat-click guard (live mode): inject recovery feedback when the
+    # same click/double coordinate repeats without screen change, and refuse
+    # dispatching on the (repeat_click_limit + 1)-th identical attempt.
+    repeat_click_tolerance_px: int = 12
+    repeat_click_limit: int = 2
 
 
 # Shortcuts the system handles, not the app in front (macOS names).
@@ -197,6 +202,9 @@ class Brain:
         # Verbs this turn ran (refused and denied lines included): a turn of
         # only say (and note/task) lines is a question to the user.
         self._turn_verbs: set[str] = set()
+        # Anti-repeat-click tracking: (verb, x_px, y_px, frame) and consecutive unchanged repeat count
+        self._last_click: tuple[str, str, int, int, Frame] | None = None
+        self._repeat_click_count: int = 0
 
     # ------------------------------------------------------------------ utils
     def _log(self, type_: str, **fields) -> None:
@@ -333,6 +341,61 @@ class Brain:
         return Command("el_point", {"el": n, "element": el, "table": table.table, "label": label}, line, cmd.index,
                        source=cmd.as_written)
 
+    def _same_screen(self, a: Frame, b: Frame) -> bool:
+        """True when two frames represent an unchanged screen."""
+        if a.seq == b.seq and a.jpeg == b.jpeg:
+            return True
+        if a.jpeg and b.jpeg and a.jpeg == b.jpeg:
+            return True
+        # changed_rect is only the delta from seq - 1, so only trust _small_change on adjacent frames
+        if abs(a.seq - b.seq) <= 1:
+            return self._small_change(a, b)
+        return False
+
+    def _matches_last_click(self, cmd: Command, frame: Frame) -> bool:
+        if self.cfg.dry_run or cmd.verb not in {"click", "double"} or self._last_click is None:
+            return False
+        x, y = int(cmd.args["x"]), int(cmd.args["y"])
+        btn = cmd.args.get("button", "left")
+        tol = self.cfg.repeat_click_tolerance_px
+        pv, pbtn, px, py, pframe = self._last_click
+        return (
+            pv == cmd.verb
+            and pbtn == btn
+            and abs(x - px) <= tol
+            and abs(y - py) <= tol
+            and self._same_screen(frame, pframe)
+        )
+
+    def _will_block_repeat_click(self, cmd: Command, frame: Frame) -> bool:
+        """Side-effect-free check used by SessionBrain to bypass safety/killswitch on repeat-click blocks."""
+        return self._matches_last_click(cmd, frame) and (self._repeat_click_count + 1) > self.cfg.repeat_click_limit
+
+    def _check_repeat_click(self, cmd: Command, frame: Frame) -> bool:
+        """Detect repeated identical clicks on an unchanged screen in live mode.
+
+        Returns True when the click should be blocked from dispatching (past
+        `repeat_click_limit`), False otherwise. Always injects crisp recovery
+        feedback starting on the 2nd consecutive identical click.
+        """
+        if self.cfg.dry_run or cmd.verb not in {"click", "double"}:
+            return False
+        x, y = int(cmd.args["x"]), int(cmd.args["y"])
+        btn = cmd.args.get("button", "left")
+        if self._matches_last_click(cmd, frame):
+            self._repeat_click_count += 1
+            self._log("repeat_click_guard", command=cmd.as_written, count=self._repeat_click_count)
+            self.feedback.append(
+                f"Repeated {cmd.as_written} ({self._repeat_click_count}x) with no screen change. "
+                "Do NOT repeat the same coordinate: use inspect X Y W H to zoom in, "
+                'open "App Name", a keyboard shortcut (e.g. cmd+shift+a, cmd+l, cmd+1..9), '
+                "an AX #N element, or say what is blocking you."
+            )
+            return self._repeat_click_count > self.cfg.repeat_click_limit
+        self._last_click = (cmd.verb, btn, x, y, frame)
+        self._repeat_click_count = 1
+        return False
+
     async def _dispatch(self, cmd: Command, timing: ActionTiming, frame: Frame, assessment: asyncio.Task | None = None) -> None:
         if self.killswitch.stopped or self.interrupted.is_set():
             self.confirmed.append(f"{cmd.as_written} (skipped: interrupted)")
@@ -342,6 +405,16 @@ class Brain:
         self._turn_verbs.add(cmd.verb)
         if self.refuses(cmd):
             self._refuse(cmd, timing, assessment)
+            return
+        if self._check_repeat_click(cmd, frame):
+            if assessment is not None:
+                assessment.cancel()
+            timing.dispatched_t = self.clock.now()
+            timing.extra["verdict"] = "deny"
+            timing.extra["error"] = "repeat_click_blocked"
+            self.confirmed.append(f"{cmd.as_written} (blocked: repeated coordinate with no screen change)")
+            self.print(f"  BLOCKED repeat {cmd.raw}: screen unchanged")
+            self._finish_timing(timing)
             return
         self._showed = True
         if cmd.verb == "inspect":
@@ -583,7 +656,7 @@ class Brain:
                 await self._dispatch(cmd, timing, frame, assessment)
                 if cmd.verb in MUTATING and timing.extra.get("verdict") != "deny":
                     self._turn_mutated = True
-                if not self.cfg.dry_run and cmd.verb in MUTATING:
+                if not self.cfg.dry_run and cmd.verb in MUTATING and timing.extra.get("verdict") != "deny":
                     w = asyncio.create_task(self._watch_app_response(timing))
                     watchers.append(w)
                     self._watchers.append(w)

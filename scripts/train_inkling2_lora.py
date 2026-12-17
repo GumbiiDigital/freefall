@@ -35,7 +35,10 @@ if str(REPO_ROOT / "src") not in sys.path:
 
 from freefall.commands import NORM1000, Command, LineParser, Rejected
 
-TOOL_JUNK_RE = re.compile(r"</?(?:tool_call|think|thought|function_call|reasoning)>", re.I)
+TOOL_JUNK_RE = re.compile(
+    r"</?(?:tool_call|think|thought|function_call|reasoning)>|<\|content_invoke_tool_json\|>|<\|call:",
+    re.I,
+)
 
 
 def build_messages(row: dict[str, Any], include_assistant: bool = True) -> list[dict[str, Any]]:
@@ -191,13 +194,14 @@ def run_val_eval(
         parsed = parser.feed(raw_out) + parser.flush()
         cmds = [p for p in parsed if isinstance(p, Command)]
         rej = [p for p in parsed if isinstance(p, Rejected)]
+        allow_inspect = row["assistant"].strip().startswith("inspect ")
         strict = (
             bool(cmds)
             and not rej
             and not parser.prose
             and not TOOL_JUNK_RE.search(raw_out)
             and "```" not in raw_out
-            and not any(c.verb in {"wait", "inspect"} for c in cmds)
+            and not any(c.verb == "wait" or (c.verb == "inspect" and not allow_inspect) for c in cmds)
         )
         if strict:
             grammar_ok += 1
@@ -347,6 +351,7 @@ def main() -> int:
     ap.add_argument("--load-in-4bit", action="store_true", default=True)
     ap.add_argument("--bf16-lora", dest="load_in_4bit", action="store_false")
     ap.add_argument("--skip-merge", action="store_true")
+    ap.add_argument("--resume", action="store_true", help="Auto-resume from latest checkpoint-* in out_dir/runs if present")
     ap.add_argument("--max-temp-c", type=float, default=83.0, help="Pause briefly between microbatches if GPU temp >= this threshold (C)")
     ap.add_argument("--seed", type=int, default=42)
     args = ap.parse_args()
@@ -420,6 +425,13 @@ def main() -> int:
         max_temp_c=args.max_temp_c,
     )
     cb.best_score = step0_res["composite_score"]
+    if args.resume and (best_dir / "val_metrics.json").exists():
+        try:
+            prev_best = json.loads((best_dir / "val_metrics.json").read_text(encoding="utf-8"))
+            cb.best_score = max(cb.best_score, float(prev_best.get("composite_score", 0.0)))
+            cb.best_step = int(prev_best.get("step", 0))
+        except Exception:
+            pass
 
     est_steps = args.max_steps if args.max_steps > 0 else max(1, math.ceil(len(train_ds) * args.epochs / args.grad_accum))
     warmup_steps = max(1, int(est_steps * 0.05)) if est_steps >= 20 else 0
@@ -438,8 +450,8 @@ def main() -> int:
         max_grad_norm=1.0,
         logging_steps=10 if est_steps >= 20 else 1,
         save_strategy="steps",
-        save_steps=max(args.eval_steps, 100),
-        save_total_limit=2,
+        save_steps=100,
+        save_total_limit=3,
         bf16=True,
         fp16=False,
         dataloader_num_workers=2,
@@ -456,8 +468,19 @@ def main() -> int:
         callbacks=[cb],
     )
 
+    resume_ckpt: str | None = None
+    if args.resume:
+        runs_dir = args.out_dir / "runs"
+        ckpts = sorted(
+            [p for p in runs_dir.glob("checkpoint-*") if p.is_dir()],
+            key=lambda p: int(p.name.split("-")[-1]) if p.name.split("-")[-1].isdigit() else -1,
+        )
+        if ckpts:
+            resume_ckpt = str(ckpts[-1])
+            print(f"[train] resuming from checkpoint {resume_ckpt}", flush=True)
+
     t_train = time.time()
-    train_out = trainer.train()
+    train_out = trainer.train(resume_from_checkpoint=resume_ckpt)
     train_sec = time.time() - t_train
     print(f"[train] finished in {train_sec/60:.1f} min, global_step={train_out.global_step}, train_loss={train_out.training_loss:.4f}", flush=True)
 
