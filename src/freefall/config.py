@@ -50,6 +50,7 @@ FREEFALL_ENVS = {
     "FREEFALL_DEXTER_URL": "dexter_url",
     "FREEFALL_POINTER_GUARD_BOX": "pointer_guard_box",
     "FREEFALL_DEXTER_ALLOW_CLEARTEXT": "dexter_allow_cleartext",
+    "FREEFALL_GS1_URL": "gs1_url",
 }
 
 CWD_CONFIG = Path("freefall.toml")
@@ -66,6 +67,7 @@ CWD_CONFIG_UNTRUSTED = frozenset({
     "base_urls", "keys", "key_envs", "decider", "risk_check", "risk_threshold", "risk_timeout_s",
     "confirmations",
     "pointer", "dexter_url", "dexter_allow_cleartext", "codex_bin",
+    "gs1_url",
 })
 
 
@@ -108,6 +110,7 @@ def check_base_url(vendor: str, url: str) -> None:
 class Config:
     provider: str = "ollama:Qwen4-35B-A3B-FITQ-4.00bpw"
     decider: str = "local"
+    gs1_url: str = "http://127.0.0.1:8002/v1"
     dry_run: bool = True
 
     # capture

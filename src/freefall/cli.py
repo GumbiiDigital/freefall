@@ -52,7 +52,7 @@ def _key_vendor(spec: str) -> str | None:
     """The vendor whose key a spec needs (None = no key needed)."""
     vendor, rest = split_spec(spec)
     if vendor in {"local", "heuristic", "none", "fake", "ollama", "lmstudio", "vllm", "openai-compatible",
-                  "chatgpt", "codex"}:
+                  "chatgpt", "codex", "gs1"}:
         return None
     if vendor == "structured":
         return _key_vendor(rest)

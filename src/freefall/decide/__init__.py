@@ -8,6 +8,7 @@ Specs:
   jev[:<model>]                  TypeSafe Jev (optional)
   jev:openrouter:<model>         Jev through OpenRouter's Decisions API,
                                  e.g. jev:openrouter:typesafe/jev-1.14
+  gs1[:<model>]                  Local bigai/GS1-4B System-One sidecar
 """
 from __future__ import annotations
 
@@ -30,6 +31,7 @@ DECIDERS: dict[str, str] = {
     "structured": "structured",
     "jev": "jev",
     "typesafe": "jev",
+    "gs1": "gs1",
 }
 
 
