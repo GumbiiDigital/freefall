@@ -189,7 +189,7 @@ class GS1Decider:
         if self.api_key:
             headers["Authorization"] = f"Bearer {self.api_key}"
 
-        client_kwargs: dict = {"timeout": self.timeout_s}
+        client_kwargs: dict = {"timeout": self.timeout_s, "trust_env": False}
         if self._transport is not None:
             client_kwargs["transport"] = self._transport
 

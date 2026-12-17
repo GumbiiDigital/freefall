@@ -76,7 +76,7 @@ def test_grounder_pointer_dispatches_click_double_and_right_click():
             json={"choices": [{"message": {"content": replies.pop(0)}}]},
         )
 
-    frame = _make_frame(3840, 2160)
+    frame = _make_frame(2560, 1440)
     ring = _ring_with(frame)
     dispatched: list[str] = []
 
@@ -311,3 +311,36 @@ def test_eval_cua_grounder_case_scores_native_res_without_downscaling(tmp_path):
     assert bad_res["hit"] is False
     assert bad_res["pred_n1000"] is None
     assert bad_res["strict_grammar"] is False
+
+
+def test_smart_resize_and_groundnext_prompt_and_tool_calls_fallback():
+    from freefall.point.grounder import (
+        GROUNDER_MAX_PIXELS,
+        build_grounding_messages,
+        extract_message_text,
+        smart_resize_dims,
+    )
+
+    assert smart_resize_dims(2560, 1440) == (2560, 1440)
+    w4k, h4k = smart_resize_dims(3840, 2160)
+    assert w4k * h4k <= GROUNDER_MAX_PIXELS
+    assert w4k % 28 == 0 and h4k % 28 == 0
+    w5k, h5k = smart_resize_dims(5120, 2880)
+    assert w5k * h5k <= GROUNDER_MAX_PIXELS
+    assert w5k % 28 == 0 and h5k % 28 == 0
+
+    frame = Frame(jpeg=b"fake", width=1920, height=1080, t=0.0)
+    msgs = build_grounding_messages("Click Save", frame, coord_space="pixels")
+    assert "<tools>" in msgs[0]["content"]
+    assert "* The screen's resolution is 1920x1080." in msgs[0]["content"]
+    assert msgs[1]["content"][1]["text"] == "Click Save"
+
+    extracted = extract_message_text(
+        {
+            "content": None,
+            "tool_calls": [
+                {"function": {"name": "computer_use", "arguments": '{"action":"left_click","coordinate":[400, 300]}'}}
+            ],
+        }
+    )
+    assert parse_grounding_xy(extracted, 1920, 1080) == (400, 300)

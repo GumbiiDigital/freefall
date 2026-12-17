@@ -48,7 +48,12 @@ if str(REPO_ROOT / "src") not in sys.path:
 
 from freefall.brain.prompt import build_context, system_prompt
 from freefall.commands import NORM1000, PIXELS, Command, LineParser, Rejected
-from freefall.point.grounder import build_grounding_messages, parse_grounding_xy
+from freefall.point.grounder import (
+    build_grounding_messages,
+    extract_message_text,
+    parse_grounding_xy,
+    prepare_frame_for_grounding,
+)
 from freefall.types import Frame
 
 DEFAULT_CACHE_DIR = REPO_ROOT / ".eval_cache"
@@ -1036,7 +1041,8 @@ def eval_grounder_case(
 ) -> dict[str, Any]:
     """Evaluate a native-resolution GroundNext pointer sidecar on a grounding item."""
     with Image.open(item["image_path"]) as im:
-        frame, orig_w, orig_h = encode_frame(im, max_edge=max(im.size), quality=90)
+        raw_frame, orig_w, orig_h = encode_frame(im, max_edge=max(im.size), quality=90)
+    frame = prepare_frame_for_grounding(raw_frame)
 
     payload = {
         "model": grounder_model,
@@ -1061,13 +1067,7 @@ def eval_grounder_case(
             choices = data.get("choices") or []
             if choices:
                 msg = choices[0].get("message") or {}
-                content = msg.get("content")
-                if isinstance(content, str):
-                    raw_text = content
-                elif isinstance(content, list):
-                    raw_text = "\n".join(
-                        p.get("text", "") for p in content if isinstance(p, dict) and isinstance(p.get("text"), str)
-                    )
+                raw_text = extract_message_text(msg)
     except Exception as exc:
         error = f"{type(exc).__name__}: {exc}"[:300]
 
@@ -1420,6 +1420,7 @@ def main() -> int:
     ap.add_argument("--grounder-url", default="", help="Optional GroundNext pointer sidecar /v1 URL for native-res grounding eval")
     ap.add_argument("--grounder-model", default="ServiceNow/GroundNext-7B-V0")
     ap.add_argument("--grounder-space", choices=[PIXELS, NORM1000], default=PIXELS)
+    ap.add_argument("--grounder-api-key", default="", help="Optional Bearer key for --grounder-url (never uses OPENAI_API_KEY)")
     ap.add_argument("--reasoning-effort", default="none", help="Sent via chat_template_kwargs for Inkling models ('none' disables thinking)")
     ap.add_argument("--suite", choices=["all", "grounding", "freefall"], default="all")
     ap.add_argument("--ssv2-limit", type=int, default=150, help="Stratified ScreenSpot-v2 desktop samples (0=all 334)")
@@ -1460,7 +1461,7 @@ def main() -> int:
 
     reasoning = None if args.reasoning_effort.lower() == "default" else args.reasoning_effort
 
-    with httpx.Client() as client:
+    with httpx.Client(trust_env=False) as client:
         # 1. Warmup request (not counted in metrics) so cold KV / CUDA graphs settle
         if freefall_cases:
             _ = eval_freefall_case(
@@ -1476,7 +1477,7 @@ def main() -> int:
                     grounder_url=args.grounder_url,
                     grounder_model=args.grounder_model,
                     grounder_space=args.grounder_space,
-                    api_key=args.api_key or None,
+                    api_key=args.grounder_api_key or None,
                 )
             else:
                 res = eval_grounding_case(

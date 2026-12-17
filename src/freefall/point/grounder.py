@@ -8,6 +8,7 @@ to `[0, width - 1] x [0, height - 1]`, and dispatches `click` / `double` /
 """
 from __future__ import annotations
 
+import io
 import json
 import math
 import re
@@ -17,6 +18,7 @@ from typing import Any
 from urllib.parse import urlsplit
 
 import httpx
+from PIL import Image
 
 from ..config import _is_loopback
 from ..types import Frame
@@ -24,6 +26,9 @@ from .dexter import PointResult, PointerError
 
 DEFAULT_GROUNDER_URL = "http://127.0.0.1:8001/v1"
 DEFAULT_GROUNDER_MODEL = "ServiceNow/GroundNext-7B-V0"
+GROUNDER_MAX_PIXELS = 6_000_000
+GROUNDER_MIN_PIXELS = 78_400
+GROUNDER_FACTOR = 28
 
 _TOOL_CALL_RE = re.compile(r"<tool_call>\s*(.*?)\s*</tool_call>", re.S | re.I)
 _COORD_KEY_RE = re.compile(
@@ -36,10 +41,83 @@ _DOUBLE_RE = re.compile(r"\bdouble[\s-]*click\b", re.I)
 _RIGHT_RE = re.compile(r"\b(?:right|context|secondary)[\s-]*click\b", re.I)
 _MIDDLE_RE = re.compile(r"\bmiddle[\s-]*click\b", re.I)
 
-_GROUNDER_SYSTEM_PROMPT = (
-    "You are a GUI grounding assistant. Locate the target UI element in the screenshot "
-    "and output a computer_use tool call with its exact [x, y] coordinate."
-)
+# Exact system prompt from ServiceNow/GroundNext-7B-V0 (`groundcua.py`).
+GROUNDNEXT_SYSTEM_PROMPT = """You are a helpful assistant.
+
+# Tools
+
+You may call one or more functions to assist with the user query.
+
+You are provided with function signatures within <tools></tools> XML tags:
+<tools>
+{{"type": "function", "function": {{"name": "computer_use", "description": "Use a mouse and keyboard to interact with a computer, and take screenshots.\\n* This is an interface to a desktop GUI. You do not have access to a terminal or applications menu. You must click on desktop icons to start applications.\\n* Some applications may take time to start or process actions, so you may need to wait and take successive screenshots to see the results of your actions. E.g. if you click on Firefox and a window doesn't open, try wait and taking another screenshot.\\n* The screen's resolution is {width}x{height}.\\n* Whenever you intend to move the cursor to click on an element like an icon, you should consult a screenshot to determine the coordinates of the element before moving the cursor.\\n* If you tried clicking on a program or link but it failed to load, even after waiting, try adjusting your cursor position so that the tip of the cursor visually falls on the element that you want to click.\\n* Make sure to click any buttons, links, icons, etc with the cursor tip in the center of the element. Don't click boxes on their edges unless asked.", "parameters": {{"properties": {{"action": {{"description": "The action to perform. The available actions are:\\n* `key`: Performs key down presses on the arguments passed in order, then performs key releases in reverse order.\\n* `type`: Type a string of text on the keyboard.\\n* `mouse_move`: Move the cursor to a specified (x, y) pixel coordinate on the screen.\\n* `left_click`: Click the left mouse button.\\n* `left_click_drag`: Click and drag the cursor to a specified (x, y) pixel coordinate on the screen.\\n* `right_click`: Click the right mouse button.\\n* `middle_click`: Click the middle mouse button.\\n* `double_click`: Double-click the left mouse button.\\n* `scroll`: Performs a scroll of the mouse scroll wheel.\\n* `wait`: Wait specified seconds for the change to happen.\\n* `terminate`: Terminate the current task and report its completion status.", "enum": ["key", "type", "mouse_move", "left_click", "left_click_drag", "right_click", "middle_click", "double_click", "scroll", "wait", "terminate"], "type": "string"}}, "keys": {{"description": "Required only by `action=key`.", "type": "array"}}, "text": {{"description": "Required only by `action=type`.", "type": "string"}}, "coordinate": {{"description": "(x, y): The x (pixels from the left edge) and y (pixels from the top edge) coordinates to move the mouse to. Required only by `action=mouse_move`, `action=left_click_drag`, `action=left_click`, `action=right_click`, `action=double_click`.", "type": "array"}}, "pixels": {{"description": "The amount of scrolling to perform. Positive values scroll up, negative values scroll down. Required only by `action=scroll`.", "type": "number"}}, "time": {{"description": "The seconds to wait. Required only by `action=wait`.", "type": "number"}}, "status": {{"description": "The status of the task. Required only by `action=terminate`.", "type": "string", "enum": ["success", "failure"]}}}}, "required": ["action"], "type": "object"}}}}}}
+</tools>
+
+For each function call, return a json object with function name and arguments within <tool_call></tool_call> XML tags:
+<tool_call>
+{{"name": <function-name>, "arguments": <args-json-object>}}
+</tool_call>"""
+
+
+def smart_resize_dims(
+    width: int,
+    height: int,
+    *,
+    factor: int = GROUNDER_FACTOR,
+    min_pixels: int = GROUNDER_MIN_PIXELS,
+    max_pixels: int = GROUNDER_MAX_PIXELS,
+) -> tuple[int, int]:
+    """Compute GroundNext/Qwen2.5-VL resized `(width, height)` when exceeding `max_pixels`."""
+    if width <= 0 or height <= 0:
+        return width, height
+    if width * height <= max_pixels:
+        return width, height
+    beta = math.sqrt((width * height) / max_pixels)
+    w_bar = max(factor, math.floor(width / beta / factor) * factor)
+    h_bar = max(factor, math.floor(height / beta / factor) * factor)
+    if w_bar * h_bar < min_pixels:
+        alpha = math.sqrt(min_pixels / max(1, w_bar * h_bar))
+        w_bar = math.ceil(w_bar * alpha / factor) * factor
+        h_bar = math.ceil(h_bar * alpha / factor) * factor
+    return w_bar, h_bar
+
+
+def prepare_frame_for_grounding(
+    frame: Frame,
+    *,
+    max_pixels: int = GROUNDER_MAX_PIXELS,
+    quality: int = 90,
+) -> Frame:
+    """Cap >6M-pixel frames (4K/5K) to GroundNext's trained pixel budget while keeping <=1440p untouched."""
+    target_w, target_h = smart_resize_dims(frame.width, frame.height, max_pixels=max_pixels)
+    if (target_w, target_h) == (frame.width, frame.height):
+        return frame
+    with Image.open(io.BytesIO(frame.jpeg)) as im:
+        resized = im.convert("RGB").resize((target_w, target_h), Image.Resampling.LANCZOS)
+        buf = io.BytesIO()
+        resized.save(buf, format="JPEG", quality=quality)
+    return Frame(jpeg=buf.getvalue(), width=target_w, height=target_h, t=frame.t, seq=frame.seq)
+
+
+def extract_message_text(msg: dict[str, Any]) -> str:
+    """Extract grounding text from OpenAI `message.content` or `message.tool_calls`."""
+    raw_content = msg.get("content")
+    if isinstance(raw_content, str) and raw_content.strip():
+        return raw_content
+    if isinstance(raw_content, list):
+        joined = "\n".join(
+            p.get("text", "") for p in raw_content if isinstance(p, dict) and isinstance(p.get("text"), str)
+        )
+        if joined.strip():
+            return joined
+    tool_calls = msg.get("tool_calls")
+    if isinstance(tool_calls, list) and tool_calls:
+        first = tool_calls[0]
+        if isinstance(first, dict):
+            fn = first.get("function")
+            if isinstance(fn, dict):
+                return json.dumps(fn)
+    return ""
 
 
 def check_grounder_url(url: str, *, allow_cleartext: bool = False) -> str:
@@ -184,23 +262,18 @@ def build_grounding_messages(
     *,
     coord_space: str = "pixels",
 ) -> list[dict[str, Any]]:
-    """Build OpenAI Chat Completions messages for high-res grounding on `frame`."""
-    scale_hint = (
-        f"normalized 0..1000 coordinates"
-        if coord_space == "norm1000"
-        else f"pixel coordinates on a {frame.width}x{frame.height} screen"
-    )
-    prompt = (
-        f"Locate the UI element for: {instruction.strip()}\n"
-        f"Respond with a computer_use left_click tool call using {scale_hint}."
-    )
+    """Build OpenAI Chat Completions messages matching GroundNext-7B-V0's trained schema."""
+    if coord_space == "norm1000":
+        sys_prompt = GROUNDNEXT_SYSTEM_PROMPT.format(width=1000, height=1000)
+    else:
+        sys_prompt = GROUNDNEXT_SYSTEM_PROMPT.format(width=frame.width, height=frame.height)
     return [
-        {"role": "system", "content": _GROUNDER_SYSTEM_PROMPT},
+        {"role": "system", "content": sys_prompt},
         {
             "role": "user",
             "content": [
                 {"type": "image_url", "image_url": {"url": frame.data_url()}},
-                {"type": "text", "text": prompt},
+                {"type": "text", "text": instruction.strip()},
             ],
         },
     ]
@@ -257,9 +330,10 @@ class GrounderPointer:
             except Exception as exc:
                 return PointResult("error", f"frame guard: {exc}")
 
+        sent_frame = prepare_frame_for_grounding(frame)
         payload = {
             "model": self.model,
-            "messages": build_grounding_messages(instruction, frame, coord_space=self.coord_space),
+            "messages": build_grounding_messages(instruction, sent_frame, coord_space=self.coord_space),
             "temperature": 0.0,
             "max_tokens": 128,
         }
@@ -267,7 +341,7 @@ class GrounderPointer:
         if self.api_key:
             headers["Authorization"] = f"Bearer {self.api_key}"
 
-        client_kwargs: dict[str, Any] = {"timeout": self.timeout_s}
+        client_kwargs: dict[str, Any] = {"timeout": self.timeout_s, "trust_env": False}
         if self._transport is not None:
             client_kwargs["transport"] = self._transport
 
@@ -290,17 +364,18 @@ class GrounderPointer:
             choices = data.get("choices") or []
             if choices:
                 msg = choices[0].get("message") or {}
-                raw_content = msg.get("content")
-                if isinstance(raw_content, str):
-                    content = raw_content
-                elif isinstance(raw_content, list):
-                    content = "\n".join(
-                        p.get("text", "") for p in raw_content if isinstance(p, dict) and isinstance(p.get("text"), str)
-                    )
+                content = extract_message_text(msg)
         except Exception:
             content = ""
 
-        xy = parse_grounding_xy(content, frame.width, frame.height, coord_space=self.coord_space)
+        xy = parse_grounding_xy(content, sent_frame.width, sent_frame.height, coord_space=self.coord_space)
+        if xy is not None and (sent_frame.width, sent_frame.height) != (frame.width, frame.height):
+            sx = frame.width / sent_frame.width
+            sy = frame.height / sent_frame.height
+            xy = (
+                max(0, min(frame.width - 1, round(xy[0] * sx))),
+                max(0, min(frame.height - 1, round(xy[1] * sy))),
+            )
         if xy is None:
             return PointResult(
                 "impossible",
@@ -357,7 +432,7 @@ async def probe(
     """Probe the grounder `/v1/models` endpoint without sending any frames."""
     base = url.rstrip("/")
     headers = {"Authorization": f"Bearer {key}"} if key else {}
-    client_kwargs: dict[str, Any] = {"timeout": timeout}
+    client_kwargs: dict[str, Any] = {"timeout": timeout, "trust_env": False}
     if transport is not None:
         client_kwargs["transport"] = transport
     t0 = time.perf_counter()
