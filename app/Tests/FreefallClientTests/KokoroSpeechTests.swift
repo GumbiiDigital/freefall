@@ -25,4 +25,33 @@ final class KokoroSpeechTests: XCTestCase {
         XCTAssertEqual(json["voice"] as? String, "af_heart")
         XCTAssertEqual(json["model"] as? String, "kokoro-82m")
     }
+
+    func testKokoroEndpointDerivesPortPlusSevenFromBrainURL() {
+        XCTAssertEqual(Speech.localKokoroEndpoint.absoluteString, "http://127.0.0.1:8772/v1/audio/speech")
+        XCTAssertEqual(
+            Speech.kokoroEndpoint(for: "ws://127.0.0.1:8765/v1/session").absoluteString,
+            "http://127.0.0.1:8772/v1/audio/speech"
+        )
+        XCTAssertEqual(
+            Speech.kokoroEndpoint(for: "ws://localhost:9000/v1/session").absoluteString,
+            "http://127.0.0.1:9007/v1/audio/speech"
+        )
+        XCTAssertEqual(
+            Speech.kokoroEndpoint(for: "ws://[::1]:8800/v1/session").absoluteString,
+            "http://127.0.0.1:8807/v1/audio/speech"
+        )
+        XCTAssertEqual(
+            Speech.kokoroEndpoint(for: "ws://127.0.0.1:8783/v1/session"),
+            Speech.localKokoroEndpoint
+        )
+        XCTAssertEqual(
+            Speech.kokoroEndpoint(for: "wss://remote.example:8765/v1/session"),
+            Speech.localKokoroEndpoint
+        )
+        XCTAssertEqual(Speech.kokoroEndpoint(for: nil), Speech.localKokoroEndpoint)
+
+        let settings = SpeechSettings(enabled: true, engine: .kokoro, voice: "af_heart", rate: 0.5)
+        let speech = Speech.make(settings, openAIKey: { nil }, brainURL: "ws://127.0.0.1:9000/v1/session") as? OpenAISpeech
+        XCTAssertEqual(speech?.request(for: "Hi").url?.absoluteString, "http://127.0.0.1:9007/v1/audio/speech")
+    }
 }

@@ -20,7 +20,7 @@ from pathlib import Path
 from websockets.asyncio.server import serve as listen
 from websockets.exceptions import ConnectionClosed, InvalidMessage, InvalidUpgrade
 
-from ..audio.tts import start_tts_server
+from ..audio.tts import start_tts_server, tts_port_for
 from .dispatch import DryRunOnly
 from .session import Session
 
@@ -182,11 +182,12 @@ async def serve(host, port, cfg):
     hub = Hub(cfg)
     path = socket_path(port)
     tts_server = None
-    if host in ("127.0.0.1", "localhost", "::1") and 1 <= port <= 65533:
+    tts_port = tts_port_for(port)
+    if host in ("127.0.0.1", "localhost", "::1") and tts_port is not None:
         try:
-            tts_server = await start_tts_server("127.0.0.1", port + 2)
+            tts_server = await start_tts_server("127.0.0.1", tts_port)
         except OSError as exc:
-            logging.getLogger(__name__).warning("local Kokoro TTS server unavailable on port %d: %s", port + 2, exc)
+            logging.getLogger(__name__).warning("local Kokoro TTS server unavailable on port %d: %s", tts_port, exc)
             tts_server = None
     try:
         async with listen(hub.websocket, host, port, max_size=8 << 20, origins=[None], logger=ws_logger()):

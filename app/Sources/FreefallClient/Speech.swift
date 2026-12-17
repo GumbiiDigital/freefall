@@ -52,17 +52,38 @@ public struct SpeechSettings: Equatable, Sendable {
 }
 
 public enum Speech {
-    /// Local Kokoro-82M HTTP endpoint hosted by the Freefall brain (`port + 2`).
-    public static let localKokoroEndpoint = URL(string: "http://127.0.0.1:8767/v1/audio/speech")!
+    /// Local Kokoro-82M HTTP endpoint hosted by the Freefall brain (`port + 7`).
+    public static let localKokoroEndpoint = URL(string: "http://127.0.0.1:8772/v1/audio/speech")!
+
+    /// Derive the local Kokoro HTTP endpoint from a loopback `brainURL` (`port + 7`),
+    /// falling back to `localKokoroEndpoint` when `brainURL` is nil, non-loopback,
+    /// out of range, or would collide with reserved port `8790`.
+    public static func kokoroEndpoint(for brainURL: String? = nil) -> URL {
+        guard let raw = brainURL?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !raw.isEmpty,
+              let components = URLComponents(string: raw),
+              let host = components.host?.lowercased(),
+              host == "127.0.0.1" || host == "localhost" || host == "::1" || host == "[::1]",
+              let port = components.port,
+              (1...65_528).contains(port)
+        else {
+            return localKokoroEndpoint
+        }
+        let ttsPort = port + 7
+        guard ttsPort != 8790, let url = URL(string: "http://127.0.0.1:\(ttsPort)/v1/audio/speech") else {
+            return localKokoroEndpoint
+        }
+        return url
+    }
 
     /// The engine for these settings, or nil when voice is off.
-    public static func make(_ s: SpeechSettings, openAIKey: () -> String?) -> SpeechEngine? {
+    public static func make(_ s: SpeechSettings, openAIKey: () -> String?, brainURL: String? = nil) -> SpeechEngine? {
         guard s.enabled else { return nil }
         let local = SystemSpeech(voice: s.engine == .system ? s.voice : nil, rate: s.rate)
         if s.engine == .kokoro {
             let valid = Set(SpeechSettings.kokoroVoices.map(\.id))
             let voice = s.voice.flatMap { valid.contains($0) ? $0 : nil } ?? "af_heart"
-            return OpenAISpeech(key: "", voice: voice, rate: s.rate, endpoint: localKokoroEndpoint,
+            return OpenAISpeech(key: "", voice: voice, rate: s.rate, endpoint: kokoroEndpoint(for: brainURL),
                                 model: "kokoro-82m", name: "kokoro", fallback: local)
         }
         if s.engine == .openai, let key = openAIKey()?.trimmingCharacters(in: .whitespacesAndNewlines), !key.isEmpty {

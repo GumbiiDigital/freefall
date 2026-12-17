@@ -138,3 +138,20 @@ def test_kokoro_http_server_health_speech_csrf_and_validation():
             await srv.wait_closed()
 
     asyncio.run(exercise())
+
+
+def test_tts_port_for_defaults_override_and_bounds(monkeypatch):
+    monkeypatch.delenv("FREEFALL_TTS_PORT", raising=False)
+    assert tts.tts_port_for(8765) == 8772
+    assert tts.tts_port_for(8765, env_override="8775") == 8775
+    assert tts.tts_port_for(8765, env_override="8790") is None
+    assert tts.tts_port_for(8783) is None
+    assert tts.tts_port_for(0) is None
+    assert tts.tts_port_for(65530) is None
+    assert tts.tts_port_for(8765, env_override="not-a-port") == 8772
+    assert tts.tts_port_for(8765, env_override="0") is None
+    assert tts.tts_port_for(8765, env_override="70000") is None
+
+    monkeypatch.setenv("FREEFALL_TTS_PORT", "8779")
+    assert tts.tts_port_for(8765) == 8779
+
