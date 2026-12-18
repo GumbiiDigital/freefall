@@ -224,9 +224,10 @@ class GS1Decider:
             log.warning("gs1 decider failed (%s); falling back to %s", type(exc).__name__, self._fallback.name)
             fallback_answers = await self._fallback.decide(questions, text=text, images=images, state=state)
             for ans in fallback_answers:
-                if ans.kind == "predicate" and ans.name not in ("addressed_to_agent", "needs_replan"):
+                if ans.kind == "predicate" and ans.name in ("step_done", "check"):
                     # Never fail-open on LocalDecider's neutral 0.5 (>= 0.5 threshold)
-                    # for verification predicates like step_done or live check.
+                    # for verification predicates; keep intent_complete at 0.5 so voice.py
+                    # min(probs) stays below its 0.7 early-trigger threshold.
                     ans.probability = None
             return fallback_answers
 

@@ -223,7 +223,7 @@ public final class ClientSession {
     }
 
     func startCapture() {
-        var box: ScreenCapturer?
+        weak var box: ScreenCapturer?
         let c = ScreenCapturer(options: configCapture(), clock: clock, initialSeq: lastSentFrameSeq) { [weak self] f in
             DispatchQueue.main.async {
                 guard let self, let cur = box, self.capturer === cur else { return }
@@ -231,15 +231,15 @@ public final class ClientSession {
             }
         }
         box = c
-        c.onLog = { [weak self] m in
+        c.onLog = { [weak self, weak c] m in
             DispatchQueue.main.async {
-                guard let self, self.capturer === c else { return }
+                guard let self, let c, self.capturer === c else { return }
                 self.events.log(m)
             }
         }
-        c.onError = { [weak self] e in
+        c.onError = { [weak self, weak c] e in
             DispatchQueue.main.async {
-                guard let self, self.capturer === c else { return }
+                guard let self, let c, self.capturer === c else { return }
                 self.events.log(e)
                 if e.contains("target app exited") { self.capturing = false }
             }

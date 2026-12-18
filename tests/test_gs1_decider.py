@@ -176,12 +176,15 @@ def test_gs1_step_done_fallback_fails_closed_never_rubber_stamps():
             [
                 Question("step_done", "predicate", "Did it finish?"),
                 Question("check", "predicate", "Is the dialog closed?"),
+                Question("intent_complete", "predicate", "Finished speaking?"),
             ],
             text="Task: open mail",
         )
     )
-    assert [a.name for a in ans_list] == ["step_done", "check"]
-    assert all(a.probability is None for a in ans_list)
+    assert [a.name for a in ans_list] == ["step_done", "check", "intent_complete"]
+    assert ans_list[0].probability is None
+    assert ans_list[1].probability is None
+    assert ans_list[2].probability == pytest.approx(0.5)
 
 
 def test_gs1_text_only_skips_blind_drive_early_done_and_passes_confirmed_actions():
