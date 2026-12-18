@@ -249,6 +249,7 @@ public final class ClientSession {
     /// False when target-app capture refused (app not on screen yet) or the
     /// bound process exited.
     var capturing = false
+    var negotiatedMaxEdge: Int?
     var appObservers: [NSObjectProtocol] = []
 
     /// Private mode: when the target app launches (or relaunches) after the
@@ -273,6 +274,7 @@ public final class ClientSession {
 
     func configCapture() -> CaptureOptions {
         var o = config.capture
+        if let edge = negotiatedMaxEdge, edge > o.maxEdge { o.maxEdge = edge }
         if o.targetApp == nil { o.targetApp = config.targetApp }
         o.mode = config.captureMode
         // Screen mode: the display the user is working on (the pointer's).
@@ -450,6 +452,13 @@ public final class ClientSession {
         case EventType.sessionCreated:
             if let c = try? env.payload(SessionCreated.self) {
                 sessionID = c.session
+                if let edge = c.capture_max_edge, edge > configCapture().maxEdge {
+                    negotiatedMaxEdge = edge
+                    if config.captureEnabled {
+                        capturer?.stop()
+                        startCapture()
+                    }
+                }
                 events.connected(c)
             }
         case EventType.labelUpdated:

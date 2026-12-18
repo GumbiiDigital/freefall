@@ -21,6 +21,7 @@ import httpx
 from PIL import Image
 
 from ..config import _is_loopback
+from ..providers._http import client as pooled_http_client
 from ..types import Frame
 from .dexter import PointResult, PointerError
 
@@ -245,6 +246,60 @@ def parse_grounding_xy(
     return px, py
 
 
+_ACTION_MAP: dict[str, tuple[str, str]] = {
+    "left_click": ("click", ""),
+    "click": ("click", ""),
+    "double_click": ("double", ""),
+    "double": ("double", ""),
+    "right_click": ("click", "right"),
+    "middle_click": ("click", "middle"),
+}
+
+
+def _extract_action_from_obj(obj: Any) -> tuple[str, str] | None:
+    if not isinstance(obj, dict):
+        return None
+    args = obj.get("arguments", obj)
+    if isinstance(args, str):
+        try:
+            args = json.loads(args)
+        except ValueError:
+            args = obj
+    if isinstance(args, dict):
+        raw_action = args.get("action")
+        if isinstance(raw_action, str):
+            mapped = _ACTION_MAP.get(raw_action.strip().lower())
+            if mapped is not None:
+                return mapped
+    return None
+
+
+def parse_grounding_action(text: str) -> tuple[str, str] | None:
+    """Extract structured `(verb, button)` from GroundNext `<tool_call>` or inline JSON."""
+    if not text:
+        return None
+    for block in _TOOL_CALL_RE.findall(text):
+        try:
+            obj = json.loads(block)
+        except ValueError:
+            continue
+        act = _extract_action_from_obj(obj)
+        if act is not None:
+            return act
+    decoder = json.JSONDecoder()
+    for idx, ch in enumerate(text):
+        if ch != "{":
+            continue
+        try:
+            obj, _ = decoder.raw_decode(text[idx:])
+        except ValueError:
+            continue
+        act = _extract_action_from_obj(obj)
+        if act is not None:
+            return act
+    return None
+
+
 def infer_action_verb(instruction: str) -> tuple[str, str]:
     """Map an instruction string to Freefall's `(verb, button)` command pair."""
     if _DOUBLE_RE.search(instruction):
@@ -253,6 +308,20 @@ def infer_action_verb(instruction: str) -> tuple[str, str]:
         return "click", "right"
     if _MIDDLE_RE.search(instruction):
         return "click", "middle"
+    return "click", ""
+
+
+def resolve_action_verb(instruction: str, model_text: str) -> tuple[str, str]:
+    """Resolve `(verb, button)` using explicit instruction verbs first, then GroundNext JSON `action`."""
+    if _DOUBLE_RE.search(instruction):
+        return "double", ""
+    if _RIGHT_RE.search(instruction):
+        return "click", "right"
+    if _MIDDLE_RE.search(instruction):
+        return "click", "middle"
+    parsed = parse_grounding_action(model_text)
+    if parsed is not None:
+        return parsed
     return "click", ""
 
 
@@ -305,30 +374,20 @@ class GrounderPointer:
         self.timeout_s = timeout_s
         self.guard = guard
         self._transport = transport
+        self.last_frame: Frame | None = None
+        self.calls: int = 0
+        self.input_tokens: int = 0
+        self.output_tokens: int = 0
+        self.spec: str = f"grounder:{self.model}"
 
-    async def point(
+    async def _request_grounding(
         self,
         instruction: str,
-        *,
-        frames,
-        dispatch: Callable[[str], Awaitable[bool]],
-        should_stop: Callable[[], bool] = lambda: False,
-        stop_after_press: bool = False,
-    ) -> PointResult:
-        if not (instruction or "").strip():
-            return PointResult("error", "empty instruction")
-        if should_stop():
-            return PointResult("stopped", "interrupted")
-
-        t0 = time.perf_counter()
-        frame = frames.newest()
-        if frame is None:
-            return PointResult("error", "no frame")
+        frame: Frame,
+    ) -> tuple[tuple[int, int] | None, str, float]:
+        """Run one GroundNext request on `frame` and return `(xy_in_frame, raw_text, inf_ms)`."""
         if self.guard is not None:
-            try:
-                self.guard(frame.jpeg)
-            except Exception as exc:
-                return PointResult("error", f"frame guard: {exc}")
+            self.guard(frame.jpeg)
 
         sent_frame = prepare_frame_for_grounding(frame)
         payload = {
@@ -341,13 +400,13 @@ class GrounderPointer:
         if self.api_key:
             headers["Authorization"] = f"Bearer {self.api_key}"
 
-        client_kwargs: dict[str, Any] = {"timeout": self.timeout_s, "trust_env": False}
-        if self._transport is not None:
-            client_kwargs["transport"] = self._transport
-
         t_req = time.perf_counter()
-        try:
-            async with httpx.AsyncClient(**client_kwargs) as client:
+        if self._transport is not None:
+            async with httpx.AsyncClient(
+                timeout=self.timeout_s,
+                trust_env=False,
+                transport=self._transport,
+            ) as client:
                 resp = await client.post(
                     f"{self.base_url}/chat/completions",
                     json=payload,
@@ -355,10 +414,24 @@ class GrounderPointer:
                 )
                 resp.raise_for_status()
                 data = resp.json()
-        except (httpx.HTTPError, TimeoutError, ValueError) as exc:
-            return PointResult("error", f"grounder request failed: {type(exc).__name__}")
+        else:
+            client = pooled_http_client(self.base_url)
+            resp = await client.post(
+                f"{self.base_url}/chat/completions",
+                json=payload,
+                headers=headers,
+                timeout=self.timeout_s,
+            )
+            resp.raise_for_status()
+            data = resp.json()
 
         inf_ms = (time.perf_counter() - t_req) * 1000
+        self.calls += 1
+        usage = data.get("usage") if isinstance(data, dict) else None
+        if isinstance(usage, dict):
+            self.input_tokens += int(usage.get("prompt_tokens") or 0)
+            self.output_tokens += int(usage.get("completion_tokens") or 0)
+
         content = ""
         try:
             choices = data.get("choices") or []
@@ -376,6 +449,52 @@ class GrounderPointer:
                 max(0, min(frame.width - 1, round(xy[0] * sx))),
                 max(0, min(frame.height - 1, round(xy[1] * sy))),
             )
+        return xy, content, inf_ms
+
+    async def locate(self, target: str, frame: Frame) -> tuple[int, int] | None:
+        """Locate `target` on `frame` in `frame` pixel coordinates (used by Live Resolver & Brain refinement)."""
+        if not (target or "").strip():
+            return None
+        self.last_frame = frame
+        try:
+            xy, _, _ = await self._request_grounding(target, frame)
+        except Exception:
+            return None
+        return xy
+
+    async def point(
+        self,
+        instruction: str,
+        *,
+        frames,
+        dispatch: Callable[[str], Awaitable[bool]],
+        should_stop: Callable[[], bool] = lambda: False,
+        stop_after_press: bool = False,
+    ) -> PointResult:
+        self.last_frame = None
+        if not (instruction or "").strip():
+            return PointResult("error", "empty instruction")
+        if should_stop():
+            return PointResult("stopped", "interrupted")
+
+        t0 = time.perf_counter()
+        frame = frames.newest()
+        if frame is None:
+            return PointResult("error", "no frame")
+        self.last_frame = frame
+        if self.guard is not None:
+            try:
+                self.guard(frame.jpeg)
+            except Exception as exc:
+                return PointResult("error", f"frame guard: {exc}")
+
+        try:
+            xy, content, inf_ms = await self._request_grounding(instruction, frame)
+        except (httpx.HTTPError, TimeoutError, ValueError) as exc:
+            return PointResult("error", f"grounder request failed: {type(exc).__name__}")
+        except Exception as exc:
+            return PointResult("error", f"frame guard: {exc}")
+
         if xy is None:
             return PointResult(
                 "impossible",
@@ -388,7 +507,7 @@ class GrounderPointer:
         if should_stop():
             return PointResult("stopped", "interrupted", steps=1, step_ms=[inf_ms], inference_ms=[inf_ms])
 
-        verb, button = infer_action_verb(instruction)
+        verb, button = resolve_action_verb(instruction, content)
         line = f"{verb} {xy[0]} {xy[1]} {button}" if button else f"{verb} {xy[0]} {xy[1]}"
 
         try:

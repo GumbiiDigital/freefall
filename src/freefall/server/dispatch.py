@@ -30,7 +30,7 @@ def stale(cmd, frame, latest, now):
     if cmd.verb in ELEMENT_REF_VERBS:
         return False  # the client re-reads the element itself before acting
     point = target(cmd, frame)
-    if not point or latest is frame or now - frame.t <= 1.5:
+    if not point or latest is frame:
         return False
     if (frame.width, frame.height, frame.meta.get("display")) != (
         latest.width,
@@ -38,6 +38,8 @@ def stale(cmd, frame, latest, now):
         latest.meta.get("display"),
     ):
         return True
+    if now - frame.t <= 1.5:
+        return False
     if frame.jpeg == latest.jpeg:
         return False
     x, y = point["x"], point["y"]

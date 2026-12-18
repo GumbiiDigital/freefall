@@ -31,7 +31,7 @@ done
 FLEET_LEASE="${FLEET_LEASE:-$HOME/.local/bin/fleet-lease}"
 TITAN_HOST="${TITAN_HOST:-titan-fabric}"
 TITAN_RAM_GIB="${TITAN_RAM_GIB:-84}"
-TITAN_TTL="${TITAN_TTL:-14400}"
+TITAN_TTL="${TITAN_TTL:-28800}"
 
 TITAN_WORK="${TITAN_WORK:-/mnt/titan-secondary2/freefall-cua}"
 HF_HOME_REMOTE="${HF_HOME_REMOTE:-$TITAN_WORK/hf_cache}"
@@ -107,6 +107,12 @@ GS1_PID=\$!
 PIDS+=("\$GS1_PID")
 wait_health $GS1_PORT /v1/models "$GS1_NAME" "\$GS1_PID"
 
+# Pre-warm GS1-4B kernels once during startup so the first live turn never times out.
+curl -fsS -m 30 -X POST "http://127.0.0.1:$GS1_PORT/v1/systemone" \
+  -H "Content-Type: application/json" \
+  -d '{"model":"$GS1_NAME","state":"warmup","questions":{"ok":{"type":"noul","instructions":"Is warmup ready?"}}}' \
+  >/dev/null 2>&1 && echo "[titan] warmed: $GS1_NAME on :$GS1_PORT" || echo "[titan] warn: $GS1_NAME warmup failed" >&2
+
 $PLANNER_CMD >"$TITAN_WORK/logs/sidecar_planner.log" 2>&1 &
 PLANNER_PID=\$!
 PIDS+=("\$PLANNER_PID")
@@ -117,8 +123,28 @@ GROUNDER_PID=\$!
 PIDS+=("\$GROUNDER_PID")
 wait_health $GROUNDER_PORT /v1/models "$GROUNDER_MODEL" "\$GROUNDER_PID"
 
-echo "[titan] all 3 Freefall sidecars ready (ports $PLANNER_PORT, $GROUNDER_PORT, $GS1_PORT)"
-wait -n
+echo "[titan] all 3 Freefall sidecars ready (ports $PLANNER_PORT, $GROUNDER_PORT, $GS1_PORT; lease TTL=${TITAN_TTL}s)"
+# Supervise independently: log any single sidecar exit without tearing down the others.
+GS1_ALIVE=1
+PLANNER_ALIVE=1
+GROUNDER_ALIVE=1
+while [[ "\$GS1_ALIVE" -eq 1 || "\$PLANNER_ALIVE" -eq 1 || "\$GROUNDER_ALIVE" -eq 1 ]]; do
+  if [[ "\$GS1_ALIVE" -eq 1 ]] && ! kill -0 "\$GS1_PID" 2>/dev/null; then
+    echo "[titan] ERROR: $GS1_NAME (pid \$GS1_PID) exited; check $TITAN_WORK/logs/sidecar_gs1.log" >&2
+    GS1_ALIVE=0
+  fi
+  if [[ "\$PLANNER_ALIVE" -eq 1 ]] && ! kill -0 "\$PLANNER_PID" 2>/dev/null; then
+    echo "[titan] ERROR: $PLANNER_NAME (pid \$PLANNER_PID) exited; check $TITAN_WORK/logs/sidecar_planner.log" >&2
+    PLANNER_ALIVE=0
+  fi
+  if [[ "\$GROUNDER_ALIVE" -eq 1 ]] && ! kill -0 "\$GROUNDER_PID" 2>/dev/null; then
+    echo "[titan] ERROR: $GROUNDER_MODEL (pid \$GROUNDER_PID) exited; check $TITAN_WORK/logs/sidecar_grounder.log" >&2
+    GROUNDER_ALIVE=0
+  fi
+  sleep 2
+done
+echo "[titan] all sidecars exited" >&2
+exit 1
 EOF
 )
 

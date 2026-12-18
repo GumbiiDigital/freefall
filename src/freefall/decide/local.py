@@ -39,6 +39,7 @@ def risk_level(text: str, levels: int = 5) -> float:
 
 class LocalDecider:
     name = "local"
+    supports_vision: bool = False
 
     async def decide(
         self, questions: list[Question], *, text: str = "", images: Sequence[Frame] = (), state: dict | None = None

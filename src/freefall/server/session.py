@@ -8,6 +8,7 @@ import uuid
 from contextlib import AsyncExitStack
 from dataclasses import asdict
 from io import BytesIO
+from urllib.parse import urlsplit
 
 from PIL import Image
 
@@ -191,12 +192,22 @@ class Session:
         self.capture_mode = capture or ("app" if self.target_app else "screen")
         if data.get("confirmations") is False:
             self.confirmations = False
+        active_pointer = None
+        try:
+            active_pointer = self.pointer()
+        except Exception:
+            active_pointer = None
+        created_extra = {}
+        if active_pointer is not None and getattr(active_pointer, "name", "") == "grounder":
+            created_extra["pointer"] = self.cfg.pointer
+            created_extra["capture_max_edge"] = self.cfg.effective_max_edge()
         await self.emit(
             "session.created",
             session=self.id,
             brain="freefall/0.2",
             provider=self.cfg.provider,
             decider=self.cfg.decider,
+            **created_extra,
         )
         await self.emit("computer.label.updated", label=self.status)
 
@@ -223,7 +234,7 @@ class Session:
         except Image.DecompressionBombError as exc:
             raise ValueError("frame too large") from exc
         with image as im:
-            if im.width * im.height > 16000000:
+            if im.width * im.height > 24000000:
                 raise ValueError("frame too large")
             im.load()
             w, h = im.size
@@ -392,12 +403,15 @@ class Session:
         """
         if not self.cfg.pointer or self.cfg.pointer.strip().lower() in ("off", "none"):
             return None
-        from ..config import split_spec
-        from ..point import get_pointer
+        from ..config import _is_loopback, split_spec
+        from ..point import get_pointer, grounder_spec
 
         vendor, _ = split_spec(self.cfg.pointer)
         if vendor == "grounder":
-            if self.capture_mode not in ("screen", "app"):
+            if self.local or self.capture_mode not in ("screen", "app"):
+                return None
+            url, _ = grounder_spec(self.cfg.pointer, self.cfg)
+            if not self.private_capture and not _is_loopback(urlsplit(url).hostname):
                 return None
             return get_pointer(self.cfg.pointer, self.cfg)
         if not self.private_capture:
@@ -600,7 +614,13 @@ class Session:
         cfg = self.cfg
         backend = make_backend(provider or cfg.live_provider, cfg, silence_ms=cfg.live_silence_ms)
         grounder = None
-        if cfg.grounder:
+        try:
+            ptr = self.pointer()
+            if ptr is not None and hasattr(ptr, "locate"):
+                grounder = ptr
+        except Exception:
+            grounder = None
+        if grounder is None and cfg.grounder:
             try:
                 grounder = ProviderGrounder(cfg.grounder, cfg)
             except Exception:
@@ -723,7 +743,7 @@ class Session:
                 self.clock,
                 self.ring,
                 fps=self.cfg.fps,
-                max_edge=self.cfg.max_edge,
+                max_edge=self.cfg.effective_max_edge(),
                 jpeg_quality=self.cfg.jpeg_quality,
                 gate=ChangeGate(self.cfg.change_threshold, self.cfg.heartbeat_s),
             ).start()

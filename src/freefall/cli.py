@@ -513,13 +513,14 @@ async def _run_async(args, cfg: Config) -> int:
         tele.close()
         return 2
     ring = FrameRing(cfg.ring_size)
+    max_edge = cfg.effective_max_edge()
     capturer = Capturer(
-        backend, display, clock, ring, fps=cfg.fps, max_edge=cfg.max_edge, jpeg_quality=cfg.jpeg_quality,
+        backend, display, clock, ring, fps=cfg.fps, max_edge=max_edge, jpeg_quality=cfg.jpeg_quality,
         gate=ChangeGate(cfg.change_threshold, cfg.heartbeat_s),
     )
     unit = "px" if sys.platform == "win32" else "pt"
     out(f"capture: {backend.name} display {display.display_id} {display.width_pt:.0f}x{display.height_pt:.0f} {unit} "
-        f"@{display.scale:g}x, <= {cfg.max_edge} px, {cfg.fps:g} fps max, change-gated")
+        f"@{display.scale:g}x, <= {max_edge} px, {cfg.fps:g} fps max, change-gated")
     capturer.start()
 
     killswitch = KillSwitch()
@@ -529,12 +530,29 @@ async def _run_async(args, cfg: Config) -> int:
                       confirm=terminal_confirm, live=live,
                       confirmations=cfg.confirmations and not getattr(args, "no_confirm", False))
     tasks = TaskStore(Path(cfg.data_dir) / "tasks.sqlite", session=tele.session_id)
+    from urllib.parse import urlsplit
     from .act.ax import element_chain
+    from .config import _is_loopback, split_spec
+    from .point import PointerError, get_pointer, grounder_spec
+
+    pointer = None
+    if cfg.pointer and cfg.pointer.strip().lower() not in ("off", "none"):
+        pvendor, _ = split_spec(cfg.pointer)
+        if pvendor == "grounder":
+            try:
+                gurl, _ = grounder_spec(cfg.pointer, cfg)
+                if _is_loopback(urlsplit(gurl).hostname):
+                    pointer = get_pointer(cfg.pointer, cfg)
+                else:
+                    out(f"pointer {cfg.pointer}: skipped in whole-screen CLI run (non-loopback)")
+            except PointerError as exc:
+                out(f"pointer {cfg.pointer}: disabled ({exc})")
 
     brain = Brain(
         provider=provider, decider=decider, ring=ring, executor=executor, gate=gate, clock=clock,
         telemetry=tele, tasks=tasks, killswitch=killswitch, printer=out, cursor=cursor_position,
         ax_chain=None if sys.platform == "win32" else element_chain,
+        pointer=pointer,
         config=BrainConfig(max_turns=cfg.max_turns, max_seconds=cfg.max_seconds, max_tokens=cfg.max_tokens,
                            frames_per_turn=cfg.frames_per_turn, app_response_timeout_s=cfg.app_response_timeout_s,
                            coordinate_space=cfg.coordinate_space,

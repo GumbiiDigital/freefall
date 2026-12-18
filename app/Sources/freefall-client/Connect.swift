@@ -28,6 +28,7 @@ enum Connect {
         cfg.captureMode = capture
         if let c = args.options["confirmations"] { cfg.confirmations = (c != "off") }
         cfg.capture.maxFPS = Double(args.options["fps"] ?? "4") ?? 4
+        if let edge = args.options["max-edge"].flatMap(Int.init), edge > 0 { cfg.capture.maxEdge = edge }
         cfg.capture.cropToTarget = !args.flags.contains("full-display")
         cfg.captureEnabled = !args.flags.contains("no-capture")
         if let c = args.options["confirm"] { cfg.autoConfirm = (c == "yes") }
@@ -38,14 +39,15 @@ enum Connect {
             cfg.pointerTolerance = tol
         }
         cfg.speakLive = args.flags.contains("speak")
-        // --tts system|openai|off: speak `say` lines (off by default here).
+        // --tts kokoro|system|openai|off: speak `say` lines (off by default here).
         switch args.options["tts"] {
         case nil, "off": break
+        case "kokoro": cfg.speech = SpeechSettings(engine: .kokoro)
         case "system": cfg.speech = SpeechSettings(engine: .system)
         case "openai":
             cfg.speech = SpeechSettings(engine: .openai)
             cfg.speechKey = { ProcessInfo.processInfo.environment["OPENAI_API_KEY"] }
-        case let t?: fail("unknown --tts '\(t)' (system|openai|off)")
+        case let t?: fail("unknown --tts '\(t)' (kokoro|system|openai|off)")
         }
         if args.flags.contains("overlay") {
             let o = OverlayController()

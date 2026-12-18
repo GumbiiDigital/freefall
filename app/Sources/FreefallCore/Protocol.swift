@@ -340,6 +340,8 @@ public struct SessionCreated: Codable, Equatable, Sendable {
     public var brain: String?
     public var provider: String?
     public var decider: String?
+    public var pointer: String?
+    public var capture_max_edge: Int?
 }
 
 public enum AgentLabel: String, Codable, CaseIterable, Sendable {

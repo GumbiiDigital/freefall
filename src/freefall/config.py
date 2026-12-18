@@ -214,6 +214,12 @@ class Config:
             envs.remove(env_name)
         envs.insert(0, env_name)
 
+    def effective_max_edge(self) -> int:
+        """Long-edge pixel cap for capture: raise to 2560px when 4K grounder pointer is enabled."""
+        if self.pointer and split_spec(self.pointer)[0] == "grounder":
+            return max(int(self.max_edge), 2560)
+        return int(self.max_edge)
+
     def public_dict(self) -> dict[str, Any]:
         """Config for logs. Contains env var names only, never values."""
         return {f.name: getattr(self, f.name) for f in fields(self)}

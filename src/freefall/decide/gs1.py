@@ -17,6 +17,7 @@ from urllib.parse import urlsplit
 import httpx
 
 from ..config import Config, _is_loopback
+from ..providers._http import client as pooled_http_client
 from ..types import Frame
 from .base import Answer, Decider, Question
 from .local import LocalDecider
@@ -149,13 +150,15 @@ def _split_url_and_model(rest: str, default_url: str, default_model: str) -> tup
 class GS1Decider:
     """System-One decider backed by a local bigai/GS1-4B server."""
 
+    supports_vision: bool = False
+
     def __init__(
         self,
         model: str = DEFAULT_GS1_MODEL,
         *,
         base_url: str = DEFAULT_GS1_URL,
         api_key: str | None = None,
-        timeout_s: float = 5.0,
+        timeout_s: float = 8.0,
         fallback: Decider | None = None,
         transport: httpx.AsyncBaseTransport | None = None,
         allow_cleartext: bool = False,
@@ -189,16 +192,27 @@ class GS1Decider:
         if self.api_key:
             headers["Authorization"] = f"Bearer {self.api_key}"
 
-        client_kwargs: dict = {"timeout": self.timeout_s, "trust_env": False}
-        if self._transport is not None:
-            client_kwargs["transport"] = self._transport
-
         try:
-            async with httpx.AsyncClient(**client_kwargs) as client:
+            if self._transport is not None:
+                async with httpx.AsyncClient(
+                    timeout=self.timeout_s,
+                    trust_env=False,
+                    transport=self._transport,
+                ) as client:
+                    response = await client.post(
+                        f"{self.base_url}/systemone",
+                        json=body,
+                        headers=headers,
+                    )
+                    response.raise_for_status()
+                    payload = response.json()
+            else:
+                client = pooled_http_client(self.base_url)
                 response = await client.post(
                     f"{self.base_url}/systemone",
                     json=body,
                     headers=headers,
+                    timeout=self.timeout_s,
                 )
                 response.raise_for_status()
                 payload = response.json()
@@ -208,7 +222,12 @@ class GS1Decider:
             return answers(questions, rows, self.name, start)
         except (httpx.HTTPError, TimeoutError, ValueError, KeyError, TypeError) as exc:
             log.warning("gs1 decider failed (%s); falling back to %s", type(exc).__name__, self._fallback.name)
-            return await self._fallback.decide(questions, text=text, images=images, state=state)
+            fallback_answers = await self._fallback.decide(questions, text=text, images=images, state=state)
+            for ans in fallback_answers:
+                if ans.name == "step_done" and ans.kind == "predicate":
+                    # Never fail-open on LocalDecider's neutral 0.5 (>= done_threshold).
+                    ans.probability = None
+            return fallback_answers
 
 
 def create(model: str, config: Config) -> GS1Decider:

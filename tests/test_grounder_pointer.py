@@ -344,3 +344,157 @@ def test_smart_resize_and_groundnext_prompt_and_tool_calls_fallback():
         }
     )
     assert parse_grounding_xy(extracted, 1920, 1080) == (400, 300)
+
+
+def test_session_blocks_non_loopback_grounder_in_drive_mode_and_local_sessions():
+    # Drive mode allows loopback grounder variants
+    for loopback in ("http://127.0.0.1:8001/v1", "http://localhost:8001/v1", "http://[::1]:8001/v1"):
+        s = Session(Config(pointer=f"grounder:{loopback}"), ws=object())
+        assert s.capture_mode == "screen"
+        assert isinstance(s.pointer(), GrounderPointer)
+
+    # Drive mode MUST block remote https:// and remote cleartext http://
+    remote_https = Session(Config(pointer="grounder:https://remote.example:8001/v1"), ws=object())
+    assert remote_https.capture_mode == "screen"
+    assert remote_https.pointer() is None
+
+    remote_http = Session(
+        Config(pointer="grounder:http://10.0.0.5:8001/v1", dexter_allow_cleartext=True),
+        ws=object(),
+    )
+    assert remote_http.pointer() is None
+
+    # Local session (ws=None) never exposes whole-screen pointer
+    local_sess = Session(Config(pointer="grounder:http://127.0.0.1:8001/v1"), ws=None)
+    assert local_sess.pointer() is None
+
+    # Private mode (target_app + app capture + remote ws) allows https:// grounder
+    private_remote = Session(Config(pointer="grounder:https://remote.example:8001/v1"), ws=object())
+    private_remote.target_app = "FixtureApp"
+    private_remote.capture_mode = "app"
+    assert isinstance(private_remote.pointer(), GrounderPointer)
+
+
+def test_grounder_structured_action_and_frame_seq_binding_and_stale_resize():
+    from freefall.act.executor import Executor
+    from freefall.act.quartz import DryRunBackend
+    from freefall.brain import Brain, BrainConfig
+    from freefall.clock import SessionClock
+    from freefall.commands import parse_line
+    from freefall.decide.fake import FakeDecider
+    from freefall.providers.fake import FakeProvider
+    from freefall.safety import KillSwitch, SafetyGate
+    from freefall.server.dispatch import stale
+
+    frame1 = _make_frame(2560, 1440)
+    frame1.seq = 10
+    frame2 = _make_frame(1920, 1080)
+    frame2.seq = 11
+    frame2.t = 0.2
+    ring = FrameRing()
+    ring.push(frame1, seq=10)
+
+    def handler(_request: httpx.Request) -> httpx.Response:
+        # Simulate a newer resized frame arriving while GroundNext is running.
+        ring.push(frame2, seq=11)
+        return httpx.Response(
+            200,
+            json={
+                "choices": [
+                    {
+                        "message": {
+                            "content": '<tool_call>{"name":"computer_use","arguments":{"action":"right_click","coordinate":[1200, 700]}}</tool_call>'
+                        }
+                    }
+                ]
+            },
+        )
+
+    ptr = GrounderPointer("http://127.0.0.1:8001/v1", transport=httpx.MockTransport(handler))
+    seen_frames: list[Frame] = []
+
+    class RecordingExecutor(Executor):
+        async def execute(self, cmd, frame):
+            seen_frames.append(frame)
+            return await super().execute(cmd, frame)
+
+    clock = SessionClock()
+    ks = KillSwitch()
+    decider = FakeDecider({"risk": 0, "step_done": 0.95})
+    brain = Brain(
+        provider=FakeProvider("test", script=['point "Open context menu on report.pdf"\ndone "ok"\n']),
+        decider=decider,
+        ring=ring,
+        executor=RecordingExecutor(DryRunBackend(), clock, ks, live=False),
+        gate=SafetyGate(decider, mode="off"),
+        clock=clock,
+        killswitch=ks,
+        pointer=ptr,
+        printer=lambda _: None,
+        config=BrainConfig(dry_run=True),
+    )
+    res = asyncio.run(brain.run("Open context menu on report.pdf"))
+    assert res.status == "done"
+    # Structured action="right_click" must be honored even without "right click" in instruction.
+    assert ptr.last_frame is frame1
+    assert any("click 1200 700 right" in c for c in brain.confirmed)
+    # Dispatched click must bind to frame1 (seq 10), NOT frame2 (seq 11).
+    click_frames = [f for f in seen_frames if f.seq == 10]
+    assert len(click_frames) >= 1
+
+    # Dimension mismatch must be treated as stale immediately even when now - frame.t <= 1.5s.
+    cmd = parse_line("click 1200 700", width=2560, height=1440)
+    assert stale(cmd, frame1, frame2, now=0.5) is True
+
+
+def test_brain_auto_refines_direct_drive_click_via_grounder_and_high_res_max_edge():
+    from freefall.act.executor import Executor
+    from freefall.act.quartz import DryRunBackend
+    from freefall.brain import Brain, BrainConfig
+    from freefall.clock import SessionClock
+    from freefall.decide.fake import FakeDecider
+    from freefall.providers.fake import FakeProvider
+    from freefall.safety import KillSwitch, SafetyGate
+
+    assert Config().effective_max_edge() == 1280
+    assert Config(pointer="grounder").effective_max_edge() == 2560
+    assert Config(pointer="grounder", max_edge=3840).effective_max_edge() == 3840
+
+    frame = _make_frame(2560, 1440)
+    ring = _ring_with(frame)
+
+    def handler(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={
+                "choices": [
+                    {
+                        "message": {
+                            "content": '<tool_call>{"name":"computer_use","arguments":{"action":"left_click","coordinate":[2100, 1200]}}</tool_call>'
+                        }
+                    }
+                ]
+            },
+        )
+
+    ptr = GrounderPointer("http://127.0.0.1:8001/v1", transport=httpx.MockTransport(handler))
+    clock = SessionClock()
+    ks = KillSwitch()
+    decider = FakeDecider({"risk": 0, "step_done": 0.95})
+    brain = Brain(
+        provider=FakeProvider("test", script=['click 100 100\ndone "ok"\n']),
+        decider=decider,
+        ring=ring,
+        executor=Executor(DryRunBackend(), clock, ks, live=False),
+        gate=SafetyGate(decider, mode="off"),
+        clock=clock,
+        killswitch=ks,
+        pointer=ptr,
+        printer=lambda _: None,
+        config=BrainConfig(dry_run=True),
+    )
+    res = asyncio.run(brain.run("Click the Settings gear icon"))
+    assert res.status == "done"
+    assert ptr.calls == 1
+    assert any("click 2100 1200" in c for c in brain.confirmed)
+

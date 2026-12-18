@@ -163,3 +163,62 @@ def test_get_decider_registry_resolves_gs1():
     assert d3.model == "GS1-4B"
 
     assert _key_vendor("gs1:GS1-4B") is None
+
+
+def test_gs1_step_done_fallback_fails_closed_never_rubber_stamps():
+    def connect_err(_request: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectError("connection refused")
+
+    decider = GS1Decider("GS1-4B", transport=httpx.MockTransport(connect_err))
+    assert decider.supports_vision is False
+    (ans,) = asyncio.run(decider.decide([Question("step_done", "predicate", "Did it finish?")], text="Task: open mail"))
+    assert ans.name == "step_done"
+    assert ans.probability is None
+
+
+def test_gs1_text_only_skips_blind_drive_early_done_and_passes_confirmed_actions():
+    from freefall.act.executor import Executor
+    from freefall.act.quartz import DryRunBackend
+    from freefall.brain import Brain, BrainConfig
+    from freefall.capture.ring import FrameRing
+    from freefall.clock import SessionClock
+    from freefall.providers.fake import FakeProvider
+    from freefall.safety import KillSwitch, SafetyGate
+
+    seen_states: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        seen_states.append(body["state"])
+        out = {}
+        for name, spec in body["questions"].items():
+            if spec["type"] == "score":
+                out[name] = {"type": "score", "score": 0.0}
+            else:
+                out[name] = {"type": "noul", "noul": 0.92}
+        return httpx.Response(200, json={"answers": out})
+
+    decider = GS1Decider("GS1-4B", transport=httpx.MockTransport(handler))
+    clock = SessionClock()
+    ring = FrameRing()
+    ring.push(Frame(jpeg=b"x", width=1920, height=1080, t=0.0), seq=1)
+    ks = KillSwitch()
+    brain = Brain(
+        provider=FakeProvider("test", script=['click 500 500\n', 'done "clicked"\n']),
+        decider=decider,
+        ring=ring,
+        executor=Executor(DryRunBackend(), clock, ks, live=False),
+        gate=SafetyGate(decider, mode="off"),
+        clock=clock,
+        killswitch=ks,
+        printer=lambda _: None,
+        config=BrainConfig(dry_run=False, app_response_timeout_s=0.01, max_turns=3),
+    )
+    res = asyncio.run(brain.run("Click the center"))
+    assert res.status == "done"
+    # Without AX elements in Drive mode, _early_done must be skipped (2 turns run),
+    # and _verify_done receives Confirmed actions evidence.
+    assert res.turns == 2
+    assert len(seen_states) == 1
+    assert "Confirmed actions:" in seen_states[0]
+
