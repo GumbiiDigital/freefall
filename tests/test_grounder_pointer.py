@@ -542,3 +542,60 @@ def test_point_dispatched_click_never_double_grounds_in_maybe_refine_click():
     assert any("click 100 200" in c for c in brain.confirmed)
     assert not any("click 999 888" in c for c in brain.confirmed)
 
+
+def test_norm1000_planner_receives_1280px_copy_while_grounder_keeps_2560px():
+    from freefall.act.executor import Executor
+    from freefall.act.quartz import DryRunBackend
+    from freefall.brain import Brain, BrainConfig
+    from freefall.clock import SessionClock
+    from freefall.decide.fake import FakeDecider
+    from freefall.providers.fake import FakeProvider
+    from freefall.safety import KillSwitch, SafetyGate
+
+    frame = _make_frame(2560, 1440)
+    ring = _ring_with(frame)
+    planner_sizes: list[tuple[int, int]] = []
+    grounder_sizes: list[tuple[int, int]] = []
+
+    class RecordingProvider(FakeProvider):
+        coordinate_space = "norm1000"
+
+        async def stream(self, messages, *, images=(), tools=(), max_tokens=800):
+            for im in images:
+                planner_sizes.append((im.width, im.height))
+            async for chunk in super().stream(messages, images=images, tools=tools, max_tokens=max_tokens):
+                yield chunk
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        img_url = body["messages"][-1]["content"][0]["image_url"]["url"]
+        _, b64 = img_url.split(",", 1)
+        import base64
+        with Image.open(BytesIO(base64.b64decode(b64))) as sent_im:
+            grounder_sizes.append(sent_im.size)
+        return httpx.Response(
+            200,
+            json={"choices": [{"message": {"content": '<tool_call>{"name":"computer_use","arguments":{"action":"left_click","coordinate":[2100, 1200]}}</tool_call>'}}]},
+        )
+
+    ptr = GrounderPointer("http://127.0.0.1:8001/v1", transport=httpx.MockTransport(handler))
+    clock = SessionClock()
+    ks = KillSwitch()
+    decider = FakeDecider({"risk": 0, "step_done": 0.95})
+    brain = Brain(
+        provider=RecordingProvider("inkling-test", script=['click 500 500\ndone "ok"\n']),
+        decider=decider,
+        ring=ring,
+        executor=Executor(DryRunBackend(), clock, ks, live=False),
+        gate=SafetyGate(decider, mode="off"),
+        clock=clock,
+        killswitch=ks,
+        pointer=ptr,
+        printer=lambda _: None,
+        config=BrainConfig(dry_run=True),
+    )
+    res = asyncio.run(brain.run("Click the Apply button"))
+    assert res.status == "done"
+    assert planner_sizes == [(1280, 720)]
+    assert grounder_sizes == [(2560, 1440)]
+

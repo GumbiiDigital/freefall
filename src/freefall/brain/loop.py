@@ -663,6 +663,36 @@ class Brain:
             timing.app_response_t = f.t
             timing.extra["app_frame_seq"] = f.seq
 
+    def _planner_frame(self, frame: Frame) -> Frame:
+        """Keep full high-res frames in the ring for GroundNext, while sending
+        a compact <=1280px copy to resolution-independent norm1000 planners."""
+        if self.space != NORM1000 or max(frame.width, frame.height) <= 1280 or not frame.jpeg:
+            return frame
+        from io import BytesIO
+        from PIL import Image
+
+        try:
+            with Image.open(BytesIO(frame.jpeg)) as im:
+                scale = 1280.0 / max(im.width, im.height)
+                nw = max(1, round(im.width * scale))
+                nh = max(1, round(im.height * scale))
+                resized = im.convert("RGB").resize((nw, nh), Image.Resampling.LANCZOS)
+                buf = BytesIO()
+                resized.save(buf, format="JPEG", quality=75)
+            return Frame(
+                jpeg=buf.getvalue(),
+                width=nw,
+                height=nh,
+                t=frame.t,
+                seq=frame.seq,
+                changed=frame.changed,
+                display=frame.display,
+                label=frame.label,
+                meta=frame.meta,
+            )
+        except Exception:
+            return frame
+
     # ------------------------------------------------------------------- turn
     async def _turn(self, turn: int) -> tuple[int, bool]:
         """Run one planner turn. Returns (#commands, stopped_early)."""
@@ -702,7 +732,7 @@ class Brain:
             background=self.cfg.background,
         )
         self.feedback = []
-        images = list(frames) + self.extra_images
+        images = [self._planner_frame(f) for f in frames] + self.extra_images
         self.extra_images = []
         prompt = system_prompt(self.space, pointer=self.pointer is not None and not self.cfg.guide, elements=bool(table),
                                guide=self.cfg.guide)
