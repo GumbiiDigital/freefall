@@ -224,8 +224,9 @@ class GS1Decider:
             log.warning("gs1 decider failed (%s); falling back to %s", type(exc).__name__, self._fallback.name)
             fallback_answers = await self._fallback.decide(questions, text=text, images=images, state=state)
             for ans in fallback_answers:
-                if ans.name == "step_done" and ans.kind == "predicate":
-                    # Never fail-open on LocalDecider's neutral 0.5 (>= done_threshold).
+                if ans.kind == "predicate" and ans.name not in ("addressed_to_agent", "needs_replan"):
+                    # Never fail-open on LocalDecider's neutral 0.5 (>= 0.5 threshold)
+                    # for verification predicates like step_done or live check.
                     ans.probability = None
             return fallback_answers
 

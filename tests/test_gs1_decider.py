@@ -171,9 +171,17 @@ def test_gs1_step_done_fallback_fails_closed_never_rubber_stamps():
 
     decider = GS1Decider("GS1-4B", transport=httpx.MockTransport(connect_err))
     assert decider.supports_vision is False
-    (ans,) = asyncio.run(decider.decide([Question("step_done", "predicate", "Did it finish?")], text="Task: open mail"))
-    assert ans.name == "step_done"
-    assert ans.probability is None
+    ans_list = asyncio.run(
+        decider.decide(
+            [
+                Question("step_done", "predicate", "Did it finish?"),
+                Question("check", "predicate", "Is the dialog closed?"),
+            ],
+            text="Task: open mail",
+        )
+    )
+    assert [a.name for a in ans_list] == ["step_done", "check"]
+    assert all(a.probability is None for a in ans_list)
 
 
 def test_gs1_text_only_skips_blind_drive_early_done_and_passes_confirmed_actions():

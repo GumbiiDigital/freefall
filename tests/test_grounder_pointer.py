@@ -498,3 +498,47 @@ def test_brain_auto_refines_direct_drive_click_via_grounder_and_high_res_max_edg
     assert ptr.calls == 1
     assert any("click 2100 1200" in c for c in brain.confirmed)
 
+
+def test_point_dispatched_click_never_double_grounds_in_maybe_refine_click():
+    from freefall.act.executor import Executor
+    from freefall.act.quartz import DryRunBackend
+    from freefall.brain import Brain, BrainConfig
+    from freefall.clock import SessionClock
+    from freefall.decide.fake import FakeDecider
+    from freefall.providers.fake import FakeProvider
+    from freefall.safety import KillSwitch, SafetyGate
+
+    frame = _make_frame(2560, 1440)
+    ring = _ring_with(frame)
+    replies = [
+        '<tool_call>{"name":"computer_use","arguments":{"action":"left_click","coordinate":[100, 200]}}</tool_call>',
+        '<tool_call>{"name":"computer_use","arguments":{"action":"left_click","coordinate":[999, 888]}}</tool_call>',
+    ]
+
+    ptr = GrounderPointer(
+        "http://127.0.0.1:8001/v1",
+        transport=httpx.MockTransport(
+            lambda _r: httpx.Response(200, json={"choices": [{"message": {"content": replies.pop(0)}}]})
+        ),
+    )
+    clock = SessionClock()
+    ks = KillSwitch()
+    decider = FakeDecider({"risk": 0, "step_done": 0.95})
+    brain = Brain(
+        provider=FakeProvider("test", script=['point "Click the File menu"\ndone "ok"\n']),
+        decider=decider,
+        ring=ring,
+        executor=Executor(DryRunBackend(), clock, ks, live=False),
+        gate=SafetyGate(decider, mode="off"),
+        clock=clock,
+        killswitch=ks,
+        pointer=ptr,
+        printer=lambda _: None,
+        config=BrainConfig(dry_run=True),
+    )
+    res = asyncio.run(brain.run("Click the Export button"))
+    assert res.status == "done"
+    assert ptr.calls == 1
+    assert any("click 100 200" in c for c in brain.confirmed)
+    assert not any("click 999 888" in c for c in brain.confirmed)
+

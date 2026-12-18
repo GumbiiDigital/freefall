@@ -223,14 +223,25 @@ public final class ClientSession {
     }
 
     func startCapture() {
-        let c = ScreenCapturer(options: configCapture(), clock: clock) { [weak self] f in
-            DispatchQueue.main.async { self?.sendFrame(f) }
+        var box: ScreenCapturer?
+        let c = ScreenCapturer(options: configCapture(), clock: clock, initialSeq: lastSentFrameSeq) { [weak self] f in
+            DispatchQueue.main.async {
+                guard let self, let cur = box, self.capturer === cur else { return }
+                self.sendFrame(f)
+            }
         }
-        c.onLog = { [weak self] m in DispatchQueue.main.async { self?.events.log(m) } }
+        box = c
+        c.onLog = { [weak self] m in
+            DispatchQueue.main.async {
+                guard let self, self.capturer === c else { return }
+                self.events.log(m)
+            }
+        }
         c.onError = { [weak self] e in
             DispatchQueue.main.async {
-                self?.events.log(e)
-                if e.contains("target app exited") { self?.capturing = false }
+                guard let self, self.capturer === c else { return }
+                self.events.log(e)
+                if e.contains("target app exited") { self.capturing = false }
             }
         }
         capturer = c
@@ -238,6 +249,7 @@ public final class ClientSession {
         Task {
             do { try await c.start() } catch {
                 await MainActor.run {
+                    guard self.capturer === c else { return }
                     self.capturing = false
                     self.events.log("capture failed: \(error.localizedDescription)")
                 }
@@ -250,6 +262,7 @@ public final class ClientSession {
     /// bound process exited.
     var capturing = false
     var negotiatedMaxEdge: Int?
+    var lastSentFrameSeq: UInt32 = 0
     var appObservers: [NSObjectProtocol] = []
 
     /// Private mode: when the target app launches (or relaunches) after the
@@ -349,6 +362,7 @@ public final class ClientSession {
 
     func sendFrame(_ f: CapturedFrame) {
         guard connection.isOpen else { return }
+        if f.seq > lastSentFrameSeq { lastSentFrameSeq = f.seq }
         connection.send(media: MediaFrame(kind: .jpeg, ts: f.ts, seq: f.seq, payload: f.jpeg))
         send(EventType.mediaFrameMeta, f.meta)
         history.record(seq: f.seq, ts: f.ts, changedRect: f.changedRect)

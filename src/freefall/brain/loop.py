@@ -210,6 +210,7 @@ class Brain:
         # Anti-repeat-click tracking: (verb, x_px, y_px, frame) and consecutive unchanged repeat count
         self._last_click: tuple[str, str, int, int, Frame] | None = None
         self._repeat_click_count: int = 0
+        self._in_pointer: bool = False
 
     # ------------------------------------------------------------------ utils
     def _log(self, type_: str, **fields) -> None:
@@ -409,18 +410,16 @@ class Brain:
     async def _maybe_refine_click(self, cmd: Command, frame: Frame, *, repeated: bool = False) -> Command:
         """Refine a raw pixel click via GrounderPointer on high-res Drive-mode frames."""
         if (
-            self.pointer is None
+            self._in_pointer
+            or self.pointer is None
             or not hasattr(self.pointer, "locate")
             or self.table is not None
             or cmd.verb not in {"click", "double"}
             or not getattr(self, "task", "")
+            or _MULTI_STEP_TASK_RE.search(self.task)
         ):
             return cmd
-        is_direct_click = (
-            not self.confirmed
-            and bool(_DIRECT_CLICK_TASK_RE.search(self.task))
-            and not _MULTI_STEP_TASK_RE.search(self.task)
-        )
+        is_direct_click = not self.confirmed and bool(_DIRECT_CLICK_TASK_RE.search(self.task))
         if not (is_direct_click or repeated):
             return cmd
         t0 = time.perf_counter()
@@ -565,7 +564,12 @@ class Brain:
             now = self.clock.now()
             t = ActionTiming(timing.turn, timing.index, f"{line}  [point {sub_index}]", f.t, now, now, now, now)
             self.print(f"  point -> {line}")
-            await self._dispatch(sub, t, f)
+            prev_in_pointer = self._in_pointer
+            self._in_pointer = True
+            try:
+                await self._dispatch(sub, t, f)
+            finally:
+                self._in_pointer = prev_in_pointer
             last = self.timings[-1] if self.timings else None
             return last is t and t.extra.get("verdict") != "deny" and not t.extra.get("error")
 
