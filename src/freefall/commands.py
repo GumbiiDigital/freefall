@@ -645,4 +645,5 @@ def coordinate_space(provider, override: str | None = None) -> str:
 
 def model_space(model: str) -> str:
     """Convention by model id, for adapters that serve many vendors' models."""
-    return NORM1000 if "gemini" in model.lower() else PIXELS
+    low = model.lower()
+    return NORM1000 if ("gemini" in low or "inkling" in low) else PIXELS

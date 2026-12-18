@@ -35,6 +35,9 @@ KOKORO_VOICES: tuple[str, ...] = (
     "bm_george",
 )
 TARGET_RATE = 24_000
+DEFAULT_TTS_PORT = 8772
+DEFAULT_TTS_PORT_OFFSET = 7
+FORBIDDEN_TTS_PORT = 8790
 
 _MODEL_BASE_URL = "https://github.com/thewh1teagle/kokoro-onnx/releases/download/model-files-v1.0"
 _MODEL_FILES: tuple[tuple[str, int], ...] = (
@@ -276,7 +279,29 @@ async def _handle_tts_http(
             pass
 
 
-async def start_tts_server(host: str = "127.0.0.1", port: int = 8767, synth: KokoroTTS | None = None):
+def tts_port_for(brain_port: int, env_override: str | None = None) -> int | None:
+    """Return the local Kokoro TTS port for `brain_port`, or None when disabled/invalid."""
+    raw = os.environ.get("FREEFALL_TTS_PORT") if env_override is None else env_override
+    if raw is not None and raw.strip():
+        try:
+            p = int(raw.strip())
+        except ValueError:
+            pass
+        else:
+            if p == FORBIDDEN_TTS_PORT or not (1 <= p <= 65_535):
+                return None
+            return p
+    if isinstance(brain_port, bool) or brain_port <= 0:
+        return None
+    candidate = brain_port + DEFAULT_TTS_PORT_OFFSET
+    if candidate > 65_535 or candidate == FORBIDDEN_TTS_PORT:
+        return None
+    return candidate
+
+
+async def start_tts_server(host: str = "127.0.0.1", port: int = DEFAULT_TTS_PORT, synth: KokoroTTS | None = None):
+    if port == FORBIDDEN_TTS_PORT:
+        raise ValueError("port 8790 is reserved and must not be bound")
     engine = synth or KokoroTTS()
     return await asyncio.start_server(
         lambda r, w: _handle_tts_http(r, w, engine),

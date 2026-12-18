@@ -296,3 +296,63 @@ def test_a_question_after_some_work_still_hands_over():
                                  dry_run=False, app_response_timeout_s=0.01)
     result = asyncio.run(brain.run("open the result"))
     assert result.status == "asked" and result.turns == 2 and len(provider.calls) == 2
+
+
+def test_repeat_click_without_screen_change_injects_recovery_feedback():
+    scripts = ["click 640 180\n", "click 642 179\n", 'press cmd+shift+a\ndone "opened tab search"\n']
+    brain, provider, backend, _ = make(
+        scripts,
+        decider=FakeDecider({"risk": 0, "step_done": 0.9}),
+        max_turns=4,
+        dry_run=False,
+        early_done_threshold=None,
+        app_response_timeout_s=0.01,
+    )
+    result = asyncio.run(brain.run("switch to my email tab"))
+    assert result.status == "done" and result.turns == 3
+    ctx3 = provider.calls[2]["messages"][1].content
+    assert "Do NOT repeat the same coordinate" in ctx3
+    assert "inspect X Y W H" in ctx3
+
+
+def test_repeat_click_past_limit_blocks_dispatch():
+    scripts = ["click 640 180\n", "click 640 180\n", "click 640 180\n", 'done "recovered"\n']
+    brain, provider, backend, _ = make(
+        scripts,
+        decider=FakeDecider({"risk": 0, "step_done": 0.9}),
+        max_turns=4,
+        dry_run=False,
+        early_done_threshold=None,
+        app_response_timeout_s=0.01,
+    )
+    result = asyncio.run(brain.run("open tab"))
+    assert result.status == "done"
+    # Only the first 2 clicks dispatch; the 3rd identical click is blocked.
+    assert len(clicks(backend)) == 2
+    assert any(t.extra.get("error") == "repeat_click_blocked" for t in result.timings)
+
+
+def test_repeat_click_resets_when_screen_changes():
+    scripts = ["click 640 180\n", "click 640 180\n", 'done "ok"\n']
+    brain, provider, backend, _ = make(
+        scripts,
+        decider=FakeDecider({"risk": 0, "step_done": 0.9}),
+        max_turns=3,
+        dry_run=False,
+        early_done_threshold=None,
+        app_response_timeout_s=0.01,
+    )
+    orig_exec = brain.executor.execute
+
+    async def exec_and_change(cmd, frame):
+        res = await orig_exec(cmd, frame)
+        if cmd.verb == "click":
+            # Simulate a genuinely new screen frame after the click
+            brain.ring.push(Frame(b"\xff\xd8new-frame-" + str(len(backend.posted)).encode(), 1280, 831, brain.clock.now(), display=DISPLAY))
+        return res
+
+    brain.executor.execute = exec_and_change  # type: ignore[method-assign]
+    result = asyncio.run(brain.run("click twice across screens"))
+    assert result.status == "done"
+    assert len(clicks(backend)) == 2
+    assert "Do NOT repeat" not in provider.calls[2]["messages"][1].content

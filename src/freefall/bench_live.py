@@ -335,6 +335,7 @@ class Bench:
                 tin = sum(e.get("input_tokens") or 0 for e in turns)
                 tout = sum(e.get("output_tokens") or 0 for e in turns)
                 r.model_calls = len(turns)
+                r.grounder_calls = sum(1 for e in ev if e["type"] in ("point", "grounder_refine"))
                 r.frames_to_model = len(turns) * self.cfg.frames_per_turn
                 stt_model = self.cfg.stt.split(":", 1)[-1]
                 r.cost_usd = (tin * pm["in_image"] + tout * pm["out_text"]) / 1e6 + len(pcm) / 2 / rate / 60 * (0.0 if self.cfg.stt.startswith("fake") else STT_PER_MIN.get(stt_model, 0.003))

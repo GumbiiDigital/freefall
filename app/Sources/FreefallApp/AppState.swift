@@ -172,7 +172,7 @@ final class AppState: ObservableObject {
 
     /// The running session keeps its engine; swap it for the new settings.
     func speechChanged() {
-        session?.setSpeech(speechSettings, key: { nil })
+        session?.setSpeech(speechSettings, key: { nil }, brainURL: brainURL)
     }
 
     @Published var status: ConnectionStatus = .off

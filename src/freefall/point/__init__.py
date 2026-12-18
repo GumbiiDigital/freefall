@@ -16,8 +16,18 @@ from typing import Protocol
 
 from ..config import Config, split_spec
 from .dexter import DexterPointer, PointerError, PointResult, check_url, cleartext_remote
+from .grounder import DEFAULT_GROUNDER_MODEL, DEFAULT_GROUNDER_URL, GrounderPointer, check_grounder_url
 
-__all__ = ["Pointer", "PointResult", "PointerError", "get_pointer", "pointer_url", "guard_for"]
+__all__ = [
+    "Pointer",
+    "PointResult",
+    "PointerError",
+    "GrounderPointer",
+    "get_pointer",
+    "pointer_url",
+    "grounder_spec",
+    "guard_for",
+]
 
 
 class Pointer(Protocol):
@@ -27,10 +37,34 @@ class Pointer(Protocol):
                     should_stop: Callable[[], bool] = ...) -> PointResult: ...
 
 
+def grounder_spec(spec: str, cfg: Config) -> tuple[str, str]:
+    """Resolve `grounder[:model | :http(s)://...[#model]]` into `(base_url, model)`."""
+    vendor, rest = split_spec(spec)
+    if vendor != "grounder":
+        raise PointerError(f"unknown pointer {spec!r}")
+    default_url = cfg.grounder_url or DEFAULT_GROUNDER_URL
+    default_model = cfg.grounder_model or DEFAULT_GROUNDER_MODEL
+    if not rest:
+        url, model = default_url, default_model
+    elif "://" in rest:
+        if "#" in rest:
+            u, m = rest.split("#", 1)
+            url, model = u.strip(), m.strip() or default_model
+        else:
+            url, model = rest, default_model
+    else:
+        url, model = default_url, rest
+    checked = check_grounder_url(url, allow_cleartext=bool(cfg.dexter_allow_cleartext))
+    return checked, model
+
+
 def pointer_url(spec: str, cfg: Config) -> str:
     vendor, rest = split_spec(spec)
+    if vendor == "grounder":
+        url, _ = grounder_spec(spec, cfg)
+        return url
     if vendor != "dexter":
-        raise PointerError(f"unknown pointer {spec!r} (use dexter or dexter:ws://host:port/ws)")
+        raise PointerError(f"unknown pointer {spec!r} (use dexter, dexter:ws://host:port/ws, or grounder)")
     url = rest or cfg.dexter_url
     if not url:
         raise PointerError("pointer dexter needs FREEFALL_DEXTER_URL (for example ws://127.0.0.1:8770/ws)")
@@ -58,6 +92,17 @@ def guard_for(cfg: Config) -> Callable[[bytes], None] | None:
 def get_pointer(spec: str, cfg: Config) -> Pointer | None:
     if not spec or spec.strip().lower() in ("off", "none"):
         return None
+    vendor, _ = split_spec(spec)
+    if vendor == "grounder":
+        url, model = grounder_spec(spec, cfg)
+        return GrounderPointer(
+            url,
+            model=model,
+            api_key=cfg.api_key("grounder"),
+            timeout_s=cfg.pointer_max_seconds,
+            guard=guard_for(cfg),
+            allow_cleartext=bool(cfg.dexter_allow_cleartext),
+        )
     from .. import __version__
 
     return DexterPointer(

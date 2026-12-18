@@ -50,6 +50,9 @@ FREEFALL_ENVS = {
     "FREEFALL_DEXTER_URL": "dexter_url",
     "FREEFALL_POINTER_GUARD_BOX": "pointer_guard_box",
     "FREEFALL_DEXTER_ALLOW_CLEARTEXT": "dexter_allow_cleartext",
+    "FREEFALL_GS1_URL": "gs1_url",
+    "FREEFALL_GROUNDER_URL": "grounder_url",
+    "FREEFALL_GROUNDER_MODEL": "grounder_model",
 }
 
 CWD_CONFIG = Path("freefall.toml")
@@ -66,6 +69,7 @@ CWD_CONFIG_UNTRUSTED = frozenset({
     "base_urls", "keys", "key_envs", "decider", "risk_check", "risk_threshold", "risk_timeout_s",
     "confirmations",
     "pointer", "dexter_url", "dexter_allow_cleartext", "codex_bin",
+    "gs1_url", "grounder_url", "grounder_model",
 })
 
 
@@ -108,6 +112,7 @@ def check_base_url(vendor: str, url: str) -> None:
 class Config:
     provider: str = "ollama:Qwen4-35B-A3B-FITQ-4.00bpw"
     decider: str = "local"
+    gs1_url: str = "http://127.0.0.1:8002/v1"
     dry_run: bool = True
 
     # capture
@@ -140,8 +145,10 @@ class Config:
     # pointer lane: the planner writes `point "Click the Apply button"` and a
     # pointer model does the mouse work. Off unless set. FREEFALL_POINTER and
     # FREEFALL_DEXTER_URL set these from the environment.
-    pointer: str = ""  # "" | "dexter" | "dexter:ws://host:port/ws"
+    pointer: str = ""  # "" | "dexter" | "dexter:ws://host:port/ws" | "grounder"
     dexter_url: str = ""
+    grounder_url: str = "http://127.0.0.1:8001/v1"
+    grounder_model: str = "ServiceNow/GroundNext-7B-V0"
     pointer_max_seconds: float = 20.0
     # When the screen does not show the effect, Dexter presses again. Cap it.
     pointer_max_presses: int = 2
@@ -206,6 +213,12 @@ class Config:
         if env_name in envs:
             envs.remove(env_name)
         envs.insert(0, env_name)
+
+    def effective_max_edge(self) -> int:
+        """Long-edge pixel cap for capture: raise to 2560px when 4K grounder pointer is enabled."""
+        if self.pointer and split_spec(self.pointer)[0] == "grounder":
+            return max(int(self.max_edge), 2560)
+        return int(self.max_edge)
 
     def public_dict(self) -> dict[str, Any]:
         """Config for logs. Contains env var names only, never values."""

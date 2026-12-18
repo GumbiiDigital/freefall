@@ -52,7 +52,7 @@ def _key_vendor(spec: str) -> str | None:
     """The vendor whose key a spec needs (None = no key needed)."""
     vendor, rest = split_spec(spec)
     if vendor in {"local", "heuristic", "none", "fake", "ollama", "lmstudio", "vllm", "openai-compatible",
-                  "chatgpt", "codex"}:
+                  "chatgpt", "codex", "gs1"}:
         return None
     if vendor == "structured":
         return _key_vendor(rest)
@@ -340,26 +340,40 @@ def doctor_notes(cfg: Config) -> list[str]:
 def pointer_check(cfg: Config, probe=None) -> tuple[str, str | None]:
     """(status line, fix or None) for the pointer lane. Sends no frames."""
     if not cfg.pointer or cfg.pointer.strip().lower() in ("off", "none"):
-        return "off (optional: FREEFALL_POINTER=dexter and FREEFALL_DEXTER_URL=ws://host:port/ws)", None
+        return "off (optional: FREEFALL_POINTER=dexter or grounder)", None
     from .point import PointerError, pointer_url
     from .point.dexter import cleartext_remote
     from .point.dexter import probe as dexter_probe
+    from .point.grounder import cleartext_remote_http
+    from .point.grounder import probe as grounder_probe
 
+    vendor, _ = split_spec(cfg.pointer)
     try:
         url = pointer_url(cfg.pointer, cfg)
     except PointerError as exc:
         return f"MISCONFIGURED: {exc}", f"The pointer lane is on but {exc}."
+    is_grounder = vendor == "grounder"
+    default_probe = grounder_probe if is_grounder else dexter_probe
+    key = cfg.api_key("grounder" if is_grounder else "dexter")
     try:
-        status = asyncio.run((probe or dexter_probe)(url, cfg.api_key("dexter")))
+        status = asyncio.run((probe or default_probe)(url, key))
     except PointerError as exc:
+        if is_grounder:
+            return f"NOT REACHABLE: {exc}", (
+                f"The pointer lane is on but no grounder answers at {url}. Start GroundNext-7B-V0 on {url}, "
+                "fix FREEFALL_GROUNDER_URL, or unset FREEFALL_POINTER."
+            )
         return f"NOT REACHABLE: {exc}", (
             f"The pointer lane is on but no dexter-server answers at {url}. Start one (on a Mac: "
             "dexter-server serve --host 127.0.0.1 --port 8770 --device mlx), fix FREEFALL_DEXTER_URL, "
             "or unset FREEFALL_POINTER.")
     line = f"{url} ok, {status}"
-    if cleartext_remote(url):
-        line += " (WARNING: ws:// to another host sends app frames unencrypted; use wss:// or an SSH tunnel)"
-    return line + ". Frames flow only from a client with a target app.", None
+    if (cleartext_remote_http(url) if is_grounder else cleartext_remote(url)):
+        scheme = "http://" if is_grounder else "ws://"
+        secure = "https://" if is_grounder else "wss://"
+        line += f" (WARNING: {scheme} to another host sends frames unencrypted; use {secure} or an SSH tunnel)"
+    scope = "Usable in Drive and Private modes." if is_grounder else "Frames flow only from a client with a target app."
+    return f"{line}. {scope}", None
 
 
 def chatgpt_plan_check(cfg: Config, find=None, status=None) -> tuple[str, str | None]:
@@ -499,13 +513,14 @@ async def _run_async(args, cfg: Config) -> int:
         tele.close()
         return 2
     ring = FrameRing(cfg.ring_size)
+    max_edge = cfg.effective_max_edge()
     capturer = Capturer(
-        backend, display, clock, ring, fps=cfg.fps, max_edge=cfg.max_edge, jpeg_quality=cfg.jpeg_quality,
+        backend, display, clock, ring, fps=cfg.fps, max_edge=max_edge, jpeg_quality=cfg.jpeg_quality,
         gate=ChangeGate(cfg.change_threshold, cfg.heartbeat_s),
     )
     unit = "px" if sys.platform == "win32" else "pt"
     out(f"capture: {backend.name} display {display.display_id} {display.width_pt:.0f}x{display.height_pt:.0f} {unit} "
-        f"@{display.scale:g}x, <= {cfg.max_edge} px, {cfg.fps:g} fps max, change-gated")
+        f"@{display.scale:g}x, <= {max_edge} px, {cfg.fps:g} fps max, change-gated")
     capturer.start()
 
     killswitch = KillSwitch()
@@ -515,12 +530,29 @@ async def _run_async(args, cfg: Config) -> int:
                       confirm=terminal_confirm, live=live,
                       confirmations=cfg.confirmations and not getattr(args, "no_confirm", False))
     tasks = TaskStore(Path(cfg.data_dir) / "tasks.sqlite", session=tele.session_id)
+    from urllib.parse import urlsplit
     from .act.ax import element_chain
+    from .config import _is_loopback, split_spec
+    from .point import PointerError, get_pointer, grounder_spec
+
+    pointer = None
+    if cfg.pointer and cfg.pointer.strip().lower() not in ("off", "none"):
+        pvendor, _ = split_spec(cfg.pointer)
+        if pvendor == "grounder":
+            try:
+                gurl, _ = grounder_spec(cfg.pointer, cfg)
+                if _is_loopback(urlsplit(gurl).hostname):
+                    pointer = get_pointer(cfg.pointer, cfg)
+                else:
+                    out(f"pointer {cfg.pointer}: skipped in whole-screen CLI run (non-loopback)")
+            except PointerError as exc:
+                out(f"pointer {cfg.pointer}: disabled ({exc})")
 
     brain = Brain(
         provider=provider, decider=decider, ring=ring, executor=executor, gate=gate, clock=clock,
         telemetry=tele, tasks=tasks, killswitch=killswitch, printer=out, cursor=cursor_position,
         ax_chain=None if sys.platform == "win32" else element_chain,
+        pointer=pointer,
         config=BrainConfig(max_turns=cfg.max_turns, max_seconds=cfg.max_seconds, max_tokens=cfg.max_tokens,
                            frames_per_turn=cfg.frames_per_turn, app_response_timeout_s=cfg.app_response_timeout_s,
                            coordinate_space=cfg.coordinate_space,
@@ -794,7 +826,8 @@ def build_parser() -> argparse.ArgumentParser:
     r = sub.add_parser("run", help="run the agent loop")
     common(r)
     r.add_argument("--provider", help="vendor:model, e.g. openrouter:google/gemini-3.1-flash-lite")
-    r.add_argument("--decider", help="local | openai:gpt-6-luna | structured:<provider> | jev")
+    r.add_argument("--decider", help="local | gs1:GS1-4B | openai:gpt-6-luna | structured:<provider> | jev")
+    r.add_argument("--pointer", help="pointer lane: off | grounder[:url] | dexter[:url]")
     r.add_argument("--text", help="task text")
     r.add_argument("--voice", action="store_true", help="listen on the microphone")
     r.add_argument("--voice-file", help="use a 16-bit WAV file as the microphone")
@@ -915,9 +948,10 @@ def cmd_serve(args):
     if cfg.pointer and cfg.pointer.strip().lower() not in ("off", "none"):
         from .point import PointerError, pointer_url
 
+        vendor, _ = split_spec(cfg.pointer)
+        scope = "(Drive and Private modes)" if vendor == "grounder" else "(used only by clients with a target app)"
         try:
-            print(f"pointer lane: {cfg.pointer} at {pointer_url(cfg.pointer, cfg)} "
-                  "(used only by clients with a target app)", flush=True)
+            print(f"pointer lane: {cfg.pointer} at {pointer_url(cfg.pointer, cfg)} {scope}", flush=True)
         except PointerError as exc:
             print(f"error: {exc}", file=sys.stderr)
             return 2

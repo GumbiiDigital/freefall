@@ -256,7 +256,9 @@
         "session": {"type": "string"},
         "brain": {"type": "string"},
         "provider": {"type": ["string", "null"]},
-        "decider": {"type": ["string", "null"]}
+        "decider": {"type": ["string", "null"]},
+        "pointer": {"type": ["string", "null"]},
+        "capture_max_edge": {"type": ["integer", "null"], "minimum": 1}
       },
       "examples": [{"session": "s_1", "brain": "freefall/0.2", "provider": "fake:demo", "decider": "local"}]
     },

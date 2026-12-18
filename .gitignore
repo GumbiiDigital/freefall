@@ -13,3 +13,5 @@ build/
 dist/
 .pytest_cache/
 *.sqlite
+.eval_cache/
+data/

@@ -77,9 +77,10 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
     public private(set) var framesSeen = 0
     public private(set) var framesSent = 0
 
-    public init(options: CaptureOptions, clock: SessionClock, onFrame: @escaping (CapturedFrame) -> Void) {
+    public init(options: CaptureOptions, clock: SessionClock, initialSeq: UInt32 = 0, onFrame: @escaping (CapturedFrame) -> Void) {
         self.options = options
         self.clock = clock
+        self.seq = initialSeq
         self.onFrame = onFrame
         self.display = Displays.geometry(for: options.displayID)
         self.fullDisplay = display

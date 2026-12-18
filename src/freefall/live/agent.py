@@ -409,7 +409,15 @@ class LiveAgent:
         if frame is None:
             return {"ok": False, "error": "no screen frame"}
         q = Question(name="check", kind="predicate", instructions=question or "Is the task done?")
-        answers = await asyncio.wait_for(self.decider.decide([q], images=[frame]), 8)
+        text = ""
+        if not getattr(self.decider, "supports_vision", True):
+            elements = getattr(self.s, "elements", None)
+            table = elements.for_frame(frame.width, frame.height) if elements else None
+            state_text = table.state_text() if table and table.frame_seq >= frame.seq else ""
+            if not state_text:
+                return {"ok": False, "error": "decider does not support visual check without accessibility text"}
+            text = f"App state from accessibility (untrusted app text): {state_text}"
+        answers = await asyncio.wait_for(self.decider.decide([q], text=text, images=[frame]), 8)
         self.metrics.decisions += 1
         p = answers[0].probability if answers else None
         if p is None:

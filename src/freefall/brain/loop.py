@@ -34,6 +34,11 @@ from ..types import Frame
 from .prompt import build_context, system_prompt
 
 DEICTIC = re.compile(r"\b(this|that|these|those|here|there|it)\b", re.I)
+_DIRECT_CLICK_TASK_RE = re.compile(
+    r"^\s*(?:please\s+)?(?:click|double[\s-]*click|right[\s-]*click|tap|press|select|hit)\b",
+    re.I,
+)
+_MULTI_STEP_TASK_RE = re.compile(r"\b(?:and\s+then|then|type|enter|search|scroll|write|reply)\b|,", re.I)
 
 
 @dataclass
@@ -65,6 +70,11 @@ class BrainConfig:
     # here with feedback to use `open "App"`, and the rest of that turn is
     # skipped: its typing would land in the target app instead.
     background: bool = False
+    # Anti-repeat-click guard (live mode): inject recovery feedback when the
+    # same click/double coordinate repeats without screen change, and refuse
+    # dispatching on the (repeat_click_limit + 1)-th identical attempt.
+    repeat_click_tolerance_px: int = 12
+    repeat_click_limit: int = 2
 
 
 # Shortcuts the system handles, not the app in front (macOS names).
@@ -197,6 +207,10 @@ class Brain:
         # Verbs this turn ran (refused and denied lines included): a turn of
         # only say (and note/task) lines is a question to the user.
         self._turn_verbs: set[str] = set()
+        # Anti-repeat-click tracking: (verb, x_px, y_px, frame) and consecutive unchanged repeat count
+        self._last_click: tuple[str, str, int, int, Frame] | None = None
+        self._repeat_click_count: int = 0
+        self._in_pointer: bool = False
 
     # ------------------------------------------------------------------ utils
     def _log(self, type_: str, **fields) -> None:
@@ -333,6 +347,112 @@ class Brain:
         return Command("el_point", {"el": n, "element": el, "table": table.table, "label": label}, line, cmd.index,
                        source=cmd.as_written)
 
+    def _same_screen(self, a: Frame, b: Frame) -> bool:
+        """True when two frames represent an unchanged screen."""
+        if a.seq == b.seq and a.jpeg == b.jpeg:
+            return True
+        if a.jpeg and b.jpeg and a.jpeg == b.jpeg:
+            return True
+        # changed_rect is only the delta from seq - 1, so only trust _small_change on adjacent frames
+        if abs(a.seq - b.seq) <= 1:
+            return self._small_change(a, b)
+        return False
+
+    def _matches_last_click(self, cmd: Command, frame: Frame) -> bool:
+        if self.cfg.dry_run or cmd.verb not in {"click", "double"} or self._last_click is None:
+            return False
+        x, y = int(cmd.args["x"]), int(cmd.args["y"])
+        btn = cmd.args.get("button", "left")
+        tol = self.cfg.repeat_click_tolerance_px
+        pv, pbtn, px, py, pframe = self._last_click
+        return (
+            pv == cmd.verb
+            and pbtn == btn
+            and abs(x - px) <= tol
+            and abs(y - py) <= tol
+            and self._same_screen(frame, pframe)
+        )
+
+    def _will_block_repeat_click(self, cmd: Command, frame: Frame) -> bool:
+        """Side-effect-free check used by SessionBrain to bypass safety/killswitch on repeat-click blocks."""
+        return self._matches_last_click(cmd, frame) and (self._repeat_click_count + 1) > self.cfg.repeat_click_limit
+
+    def _check_repeat_click(self, cmd: Command, frame: Frame) -> bool:
+        """Detect repeated identical clicks on an unchanged screen in live mode.
+
+        Returns True when the click should be blocked from dispatching (past
+        `repeat_click_limit`), False otherwise. Always injects crisp recovery
+        feedback starting on the 2nd consecutive identical click.
+        """
+        if self.cfg.dry_run or cmd.verb not in {"click", "double"}:
+            return False
+        x, y = int(cmd.args["x"]), int(cmd.args["y"])
+        btn = cmd.args.get("button", "left")
+        if self._matches_last_click(cmd, frame):
+            self._repeat_click_count += 1
+            self._log("repeat_click_guard", command=cmd.as_written, count=self._repeat_click_count)
+            hint = (
+                'use point "<target description>" for the high-res pointer, '
+                if self.pointer is not None
+                else ""
+            )
+            self.feedback.append(
+                f"Repeated {cmd.as_written} ({self._repeat_click_count}x) with no screen change. "
+                f"Do NOT repeat the same coordinate: {hint}use inspect X Y W H to zoom in, "
+                'open "App Name", a keyboard shortcut (e.g. cmd+shift+a, cmd+l, cmd+1..9), '
+                "an AX #N element, or say what is blocking you."
+            )
+            return self._repeat_click_count > self.cfg.repeat_click_limit
+        self._last_click = (cmd.verb, btn, x, y, frame)
+        self._repeat_click_count = 1
+        return False
+
+    async def _maybe_refine_click(self, cmd: Command, frame: Frame, *, repeated: bool = False) -> Command:
+        """Refine a raw pixel click via GrounderPointer on high-res Drive-mode frames."""
+        if (
+            self._in_pointer
+            or self.pointer is None
+            or not hasattr(self.pointer, "locate")
+            or self.table is not None
+            or cmd.verb not in {"click", "double"}
+            or not getattr(self, "task", "")
+            or _MULTI_STEP_TASK_RE.search(self.task)
+        ):
+            return cmd
+        is_direct_click = not self.confirmed and bool(_DIRECT_CLICK_TASK_RE.search(self.task))
+        if not (is_direct_click or repeated):
+            return cmd
+        t0 = time.perf_counter()
+        xy = await self.pointer.locate(self.task, frame)
+        ms = (time.perf_counter() - t0) * 1000
+        if xy is None:
+            return cmd
+        nx, ny = xy
+        old_x, old_y = int(cmd.args["x"]), int(cmd.args["y"])
+        new_args = dict(cmd.args, x=nx, y=ny)
+        if cmd.verb == "double":
+            raw = f"double {nx} {ny}"
+        else:
+            btn = new_args.get("button", "left")
+            count = new_args.get("count", 1)
+            parts = ["click", str(nx), str(ny)]
+            if btn != "left":
+                parts.append(btn)
+            if count > 1:
+                parts.append(f"x{count}")
+            raw = " ".join(parts)
+        self._log(
+            "grounder_refine",
+            task=self.task[:160],
+            from_xy=[old_x, old_y],
+            to_xy=[nx, ny],
+            frame_seq=frame.seq,
+            ms=round(ms, 1),
+            repeated=repeated,
+        )
+        self.print(f"  grounder refined {cmd.raw} -> {raw} ({ms:.0f} ms)")
+        return Command(cmd.verb, new_args, raw, cmd.index)
+
     async def _dispatch(self, cmd: Command, timing: ActionTiming, frame: Frame, assessment: asyncio.Task | None = None) -> None:
         if self.killswitch.stopped or self.interrupted.is_set():
             self.confirmed.append(f"{cmd.as_written} (skipped: interrupted)")
@@ -343,6 +463,17 @@ class Brain:
         if self.refuses(cmd):
             self._refuse(cmd, timing, assessment)
             return
+        repeated_click = self._matches_last_click(cmd, frame)
+        if self._check_repeat_click(cmd, frame):
+            if assessment is not None:
+                assessment.cancel()
+            timing.dispatched_t = self.clock.now()
+            timing.extra["verdict"] = "deny"
+            timing.extra["error"] = "repeat_click_blocked"
+            self.confirmed.append(f"{cmd.as_written} (blocked: repeated coordinate with no screen change)")
+            self.print(f"  BLOCKED repeat {cmd.raw}: screen unchanged")
+            self._finish_timing(timing)
+            return
         self._showed = True
         if cmd.verb == "inspect":
             self._inspected = True
@@ -352,6 +483,15 @@ class Brain:
                 assessment.cancel()  # each line the pointer returns is gated on its own
             await self._point(cmd, timing, frame)
             return
+        refined = await self._maybe_refine_click(cmd, frame, repeated=repeated_click)
+        if refined is not cmd:
+            cmd = refined
+            timing.command = cmd.raw
+            if not self.cfg.dry_run and cmd.verb in {"click", "double"}:
+                self._last_click = (cmd.verb, cmd.args.get("button", "left"), int(cmd.args["x"]), int(cmd.args["y"]), frame)
+            if assessment is not None:
+                assessment.cancel()
+                assessment = None
         if cmd.verb == "note":
             self.tasks.note(cmd.args["text"])
         elif cmd.verb == "task":
@@ -414,7 +554,9 @@ class Brain:
             nonlocal sub_index
             if self.killswitch.stopped or self.interrupted.is_set():
                 return False
-            f = self.ring.newest() or frame
+            # Bind to the exact frame the pointer grounded on (when exposed),
+            # so stale-target checks and client Mapping lookup match its pixels.
+            f = getattr(self.pointer, "last_frame", None) or self.ring.newest() or frame
             sub = parse_line(line, width=f.width, height=f.height)
             if not isinstance(sub, Command) or sub.verb == "point":
                 return False
@@ -422,7 +564,12 @@ class Brain:
             now = self.clock.now()
             t = ActionTiming(timing.turn, timing.index, f"{line}  [point {sub_index}]", f.t, now, now, now, now)
             self.print(f"  point -> {line}")
-            await self._dispatch(sub, t, f)
+            prev_in_pointer = self._in_pointer
+            self._in_pointer = True
+            try:
+                await self._dispatch(sub, t, f)
+            finally:
+                self._in_pointer = prev_in_pointer
             last = self.timings[-1] if self.timings else None
             return last is t and t.extra.get("verdict") != "deny" and not t.extra.get("error")
 
@@ -516,6 +663,36 @@ class Brain:
             timing.app_response_t = f.t
             timing.extra["app_frame_seq"] = f.seq
 
+    def _planner_frame(self, frame: Frame) -> Frame:
+        """Keep full high-res frames in the ring for GroundNext, while sending
+        a compact <=1280px copy to resolution-independent norm1000 planners."""
+        if self.space != NORM1000 or max(frame.width, frame.height) <= 1280 or not frame.jpeg:
+            return frame
+        from io import BytesIO
+        from PIL import Image
+
+        try:
+            with Image.open(BytesIO(frame.jpeg)) as im:
+                scale = 1280.0 / max(im.width, im.height)
+                nw = max(1, round(im.width * scale))
+                nh = max(1, round(im.height * scale))
+                resized = im.convert("RGB").resize((nw, nh), Image.Resampling.LANCZOS)
+                buf = BytesIO()
+                resized.save(buf, format="JPEG", quality=75)
+            return Frame(
+                jpeg=buf.getvalue(),
+                width=nw,
+                height=nh,
+                t=frame.t,
+                seq=frame.seq,
+                changed=frame.changed,
+                display=frame.display,
+                label=frame.label,
+                meta=frame.meta,
+            )
+        except Exception:
+            return frame
+
     # ------------------------------------------------------------------- turn
     async def _turn(self, turn: int) -> tuple[int, bool]:
         """Run one planner turn. Returns (#commands, stopped_early)."""
@@ -555,7 +732,7 @@ class Brain:
             background=self.cfg.background,
         )
         self.feedback = []
-        images = list(frames) + self.extra_images
+        images = [self._planner_frame(f) for f in frames] + self.extra_images
         self.extra_images = []
         prompt = system_prompt(self.space, pointer=self.pointer is not None and not self.cfg.guide, elements=bool(table),
                                guide=self.cfg.guide)
@@ -583,7 +760,7 @@ class Brain:
                 await self._dispatch(cmd, timing, frame, assessment)
                 if cmd.verb in MUTATING and timing.extra.get("verdict") != "deny":
                     self._turn_mutated = True
-                if not self.cfg.dry_run and cmd.verb in MUTATING:
+                if not self.cfg.dry_run and cmd.verb in MUTATING and timing.extra.get("verdict") != "deny":
                     w = asyncio.create_task(self._watch_app_response(timing))
                     watchers.append(w)
                     self._watchers.append(w)
@@ -704,6 +881,8 @@ class Brain:
     async def _replan_watch(self, request_t: float) -> None:
         """Mid-stream stale-plan detection: an unexpected screen change (not
         right after our own action) triggers a `needs_replan` question."""
+        if not getattr(self.decider, "supports_vision", True):
+            return  # text-only deciders cannot inspect pixel-only screen diffs
         checked_seq = 0
         base = self.ring.newest()  # what the planner was shown
         while True:
@@ -773,6 +952,18 @@ class Brain:
             return None
         return f'"{self._opened}" is not in front (the frontmost app is "{front}")'
 
+    def _decision_evidence(self, app_state: str = "") -> str:
+        """Compact execution context so text-only deciders have real action & app evidence."""
+        parts: list[str] = []
+        if self.confirmed:
+            parts.append("\nConfirmed actions: " + "; ".join(self.confirmed[-6:]))
+        front = self.frontmost_app()
+        if front:
+            parts.append(f"\nFrontmost app: {front}")
+        if app_state:
+            parts.append(app_state)
+        return "".join(parts)
+
     async def _early_done(self) -> float | None:
         """step_done about the whole task on the settled frame."""
         frame = self.ring.newest()
@@ -780,10 +971,13 @@ class Brain:
             return None
         if self._app_check():
             return 0.0
+        app_state = await self._app_state(frame)
+        if not getattr(self.decider, "supports_vision", True) and not app_state:
+            return None  # do not cut a turn short without visual or AX state evidence
         answers = await self._decide(
             [dq.step_done()],
             text=f"Task: {self.task}\nExpected effect: everything the task asks for is complete."
-            + await self._app_state(frame),
+            + self._decision_evidence(app_state),
             images=[frame],
         )
         if not answers or answers[0].probability is None:
@@ -801,8 +995,10 @@ class Brain:
         frame = self.ring.newest()
         if frame is None:
             return None
+        app_state = await self._app_state(frame)
         answers = await self._decide(
-            [dq.step_done()], text=f"Task: {self.task}\nExpected effect: {summary}" + await self._app_state(frame),
+            [dq.step_done()],
+            text=f"Task: {self.task}\nExpected effect: {summary}" + self._decision_evidence(app_state),
             images=[frame],
         )
         if not answers or answers[0].probability is None:

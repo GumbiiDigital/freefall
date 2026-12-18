@@ -5,10 +5,12 @@ import Foundation
 /// Converts any PCM buffer to 24 kHz mono 16-bit little-endian samples.
 public final class PCMConverter {
     public static let outputFormat = AVAudioFormat(commonFormat: .pcmFormatInt16, sampleRate: 24_000, channels: 1, interleaved: true)!
+    let inputFormat: AVAudioFormat
     let converter: AVAudioConverter
 
     public init?(from input: AVAudioFormat) {
         guard let c = AVAudioConverter(from: input, to: Self.outputFormat) else { return nil }
+        inputFormat = input
         converter = c
     }
 
@@ -128,8 +130,20 @@ public final class MicrophonePermission: ObservableObject {
 
 /// Microphone -> 24 kHz mono PCM16 chunks. Starting it opens the mic (and may
 /// prompt for permission); nothing starts it until the user holds the talk key.
+/// Creates a fresh AVAudioEngine on every start so switching macOS default input
+/// devices (e.g. 1-ch webcam <-> 2-ch USB mic) never hits a stale audio graph.
 public final class MicStreamer {
-    let engine = AVAudioEngine()
+    public enum MicError: LocalizedError {
+        case unavailableInputFormat
+        public var errorDescription: String? {
+            switch self {
+            case .unavailableInputFormat:
+                return "No active audio input format (check macOS Sound Input device)"
+            }
+        }
+    }
+
+    var engine: AVAudioEngine?
     var converter: PCMConverter?
     var chunker = PCMChunker()
     public var onChunk: ((Data) -> Void)?
@@ -142,25 +156,43 @@ public final class MicStreamer {
 
     public func start() throws {
         guard !running else { return }
-        let input = engine.inputNode
+        let eng = AVAudioEngine()
+        let input = eng.inputNode
         let fmt = input.outputFormat(forBus: 0)
+        guard fmt.sampleRate > 0, fmt.channelCount > 0 else {
+            throw MicError.unavailableInputFormat
+        }
         converter = PCMConverter(from: fmt)
-        input.installTap(onBus: 0, bufferSize: 1024, format: fmt) { [weak self] buf, _ in self?.handle(buf) }
-        try engine.start()
+        // format: nil uses the live bus format dynamically, avoiding ObjC NSException
+        // crashes in InstallTapOnNode when default input channel counts change.
+        input.installTap(onBus: 0, bufferSize: 1024, format: nil) { [weak self] buf, _ in self?.handle(buf) }
+        do {
+            try eng.start()
+        } catch {
+            input.removeTap(onBus: 0)
+            eng.stop()
+            converter = nil
+            throw error
+        }
+        engine = eng
         running = true
     }
 
     public func stop() {
         guard running else { return }
-        engine.inputNode.removeTap(onBus: 0)
-        engine.stop()
+        engine?.inputNode.removeTap(onBus: 0)
+        engine?.stop()
+        engine = nil
+        converter = nil
         running = false
         if let tail = chunker.flush() { onChunk?(tail) }
     }
 
     /// Public so tests can feed generated buffers without a microphone.
     public func handle(_ buf: AVAudioPCMBuffer) {
-        if converter == nil { converter = PCMConverter(from: buf.format) }
+        if converter == nil || converter?.inputFormat != buf.format {
+            converter = PCMConverter(from: buf.format)
+        }
         guard let samples = converter?.convert(buf), !samples.isEmpty else { return }
         onLevel?(AudioLevel.level(samples))
         for c in chunker.push(samples) { onChunk?(c) }
